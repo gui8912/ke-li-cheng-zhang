@@ -541,11 +541,30 @@ def polish(text, log=print, progress=None):
     m = find_model()
     # 【新增 v2.2】云端模型把这一稿的 token 用量与折算费用带回界面
     usage = llm.estimate() if hasattr(llm, "estimate") else None
+    # 【新增 v2.13】云端润色再落一份累计账本（本地 llama.cpp 不计费、不记）。
+    # 整包 try：记账写盘失败绝不能让十几分钟的润色结果丢掉。
+    usage_total = None
+    if usage:
+        try:
+            import usage_ledger as UL
+            import cloud_llm as CL
+            cfg = CL.load_config()
+            UL.record(usage.get("usage") or {},
+                      cost_cny=usage.get("cost_cny") or 0,
+                      model=(getattr(llm, "model_name", None)
+                             or cfg.get("model") or ""),
+                      preset=cfg.get("preset") or "", backend="cloud",
+                      calls=usage.get("calls") or 0)
+            usage_total = UL.summary()
+        except Exception:
+            usage_total = None
     return {
         "source": text,
         "polished": out,
         "tail": last_sentence(text),
         "audit": audit(text, out),
+        # 【新增 v2.13】出处核验明细，前端 diff 区据此标注"无原文依据"的句子
+        "provenance": provenance(text, out),
         "diff": diff_ops(text, out),
         "chunks": len(chunks),
         "chunk_chars": limit,
@@ -558,6 +577,7 @@ def polish(text, log=print, progress=None):
         "model": getattr(llm, "model_name", None) or (m.name if m else ""),
         "backend": "cloud" if usage else "local",
         "usage": usage,
+        "usage_total": usage_total,   # 【新增 v2.13】累计用量看板（仅云端）
     }
 
 
@@ -622,6 +642,63 @@ def coverage(src, out):
         return 1.0, []
     miss = [s for s in sents if _partial_ratio(s, out_n) < 70]
     return round(1 - len(miss) / len(sents), 2), miss
+
+
+# 【新增 v2.13】出处核验：借鉴 vsum 的「摘要回查门」，按本项目场景适配。
+# vsum 面向抽取式摘要，可以硬要求"要点必须是原文子串"；课理成章是整句顺滑
+# 改写，提示词第 3 条明确允许改变句式与语序，照搬子串判定会把正常润色全判废。
+# 因此这里反过来看两件事：**输出里有没有凭空多出来的事实**，以及
+# **有没有整句在原文中找不到依据**。只标记、不删改，判断权仍交给使用者。
+# 与 coverage() 正好互补：coverage 查"原文句子有没有被漏掉"（防漏），
+# 这里查"输出句子有没有原文依据"（防增）。
+PROVENANCE_MIN_LEN = 8       # 太短的应答句（"好的。"）不参与核验
+PROVENANCE_UNVERIFIED = 40   # 与原文最佳句相似度低于此值，视为整句无依据
+
+
+def provenance(src: str, out: str) -> dict:
+    """逐句核验讲稿的原文依据，返回机器可读明细。
+
+    · added_numbers / added_clauses：**确定性信号**。用 audit 同一套归一化
+      （中文数字、条款号、百分比）比较集合，输出里凭空出现的数字或条款号
+      在药品监管语境下最危险（"检查了 350 家"被写成"检查了 500 家"），
+      归一化后仍对不上就一定是新增，不是写法差异。
+    · unverified：**弱信号**。改写幅度大时 3-gram 覆盖率天然偏低，所以阈值
+      压到 40，只抓"整句与原稿几乎无关"的情况，仅作参考，不单独拦采用。
+    """
+    src_n, out_n = _norm_text(src), _norm_text(out)
+    s_nums = set(_norm_num(t) for t in NUM_RE.findall(_prep_numbers(src)))
+    # 【新增 v2.13】中文数量词兜底：模型把「三百五十家」写成「350家」是
+    # 规则允许的写法变化，不是凭空新增。原文里成串的中文数字先折算成阿拉伯
+    # 加入基准集合，否则正常的数字规范化会被误报成"编造"。
+    # 只收 2 字以上的连续数字串，单字（"两品一械"的"两"）不参与。
+    for m in re.findall(r"[〇零一二三四五六七八九十百千两]{2,}",
+                        _prep_numbers(src)):
+        v = _cn_int(m)
+        if v is not None:
+            s_nums.add(f"{v:g}")
+    o_nums = [_norm_num(t) for t in NUM_RE.findall(_prep_numbers(out))]
+    s_cl = set(_norm_clause(t) for t in CLAUSE_RE.findall(_prep_numbers(src)))
+    o_cl = [_norm_clause(t) for t in CLAUSE_RE.findall(_prep_numbers(out))]
+    added_numbers = [t for t in dict.fromkeys(o_nums) if t not in s_nums]
+    added_clauses = [t for t in dict.fromkeys(o_cl) if t not in s_cl]
+
+    s_sents = [s.strip() for s in re.split(r"[。！？\n]", src_n)
+               if len(s.strip()) >= 6]
+    o_sents = [s.strip() for s in re.split(r"[。！？\n]", out_n)
+               if len(s.strip()) >= PROVENANCE_MIN_LEN]
+    unverified = []
+    for s in o_sents:
+        best = max((_partial_ratio(s, t) for t in s_sents), default=0.0)
+        if best < PROVENANCE_UNVERIFIED:
+            unverified.append(s[:40])
+    return {
+        "total": len(o_sents),
+        "unverified": unverified[:20],
+        "unverified_count": len(unverified),
+        "ratio": round(len(unverified) / max(1, len(o_sents)), 3),
+        "added_numbers": added_numbers[:8],
+        "added_clauses": added_clauses[:8],
+    }
 
 
 # ---------------------------------------------------------------- 红线
@@ -779,6 +856,23 @@ def audit(src, out):
     left = [f for f in FILLERS if f in out]
     res["残留口语（参考）"] = _item(
         not left, "info", "无" if not left else "仍有：" + "、".join(left))
+
+    # 【新增 v2.13】出处核验（防新增信息）。刻意给 hard=False：这是"待复核"
+    # 提示，不是否决项——提示词允许用户改变句式，相似度低不等于编造，
+    # 不能像 v2.8 之前那样把「采用」按钮重新变灰。
+    pv = provenance(src, out)
+    facts = pv["added_numbers"] + pv["added_clauses"]
+    weak = pv["ratio"] > 0.15 and pv["total"] >= 5
+    bits = []
+    if facts:
+        bits.append("疑似新增：" + "、".join(facts[:5]))
+    if weak:
+        bits.append(f"{pv['unverified_count']}/{pv['total']} 句找不到原文依据")
+    res["出处核验（防新增）"] = _item(
+        not (facts or weak), "warn" if (facts or weak) else "info",
+        "；".join(bits) if bits else
+        f"{pv['total']} 句均有原文依据，无新增数字/条款号",
+        hard=False)
     return res
 
 

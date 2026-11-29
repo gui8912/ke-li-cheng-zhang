@@ -2223,6 +2223,18 @@ def api_llm_status():
             "thinking_supported": CL.supports_thinking(cfg)}
 
 
+@app.get("/api/usage")
+def api_usage():
+    """【新增 v2.13】云端润色累计用量（借鉴 video-parser 的用量看板）。
+
+    只回统计数字：累计 / 本月 / 按模型 / 近 30 天 token。
+    账本在 config/usage.json，不含正文、文件名或 API Key，也不入库。
+    本地 llama.cpp 后端不产生费用，天然不会出现在账本里。
+    """
+    import usage_ledger as UL
+    return {"ok": True, **UL.summary()}
+
+
 # ─────────── 【新增 v2.2】云端润色模型设置 ───────────
 # 密钥只落本机 config/cloud_llm.json（已排除出 git），状态接口只回脱敏串。
 

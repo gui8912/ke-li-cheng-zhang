@@ -18,6 +18,11 @@
      并且任何异常响应 / 网络错误都保留原字幕、显示真实原因；
      drawCues() 再加一层数组守卫，杜绝「全空且无提示」。
 
+【修改 v2.13】「重新清理」被重构成共用函数 runReclean(fromCurrent)，
+新增「按新词表重跑当前稿」入口（从 state.cues 出发、保留手工修改）。
+原来四处按字面量匹配旧结构的断言改为按新结构断言，语义一条没放松：
+旧入口仍从 state.raw 出发、失败仍标红、仍包在 try/catch、成功才写快照。
+
 本脚本纯离线、不碰服务与队列，可在识别任务运行中安全执行。
 """
 import re
@@ -64,7 +69,13 @@ def main():
        "state.fileId || state.taskId || state.stem || 'reclean'" in web)
     ok("不再直接传空串 file_id",
        "fd.append('file_id', state.fileId || '')" not in web)
-    ok("仍从原始字幕重跑", "JSON.stringify(state.raw)" in web)
+    # 【修改 v2.13】改成共用函数后不再出现字面量 JSON.stringify(state.raw)，
+    # 但旧入口必须仍然走 raw；新入口才走当前稿。两条都要钉住。
+    ok("旧入口仍从原始字幕重跑",
+       "const source = fromCurrent ? state.cues : state.raw;" in web
+       and "$('#btnReclean').onclick = ()=>runReclean(false);" in web)
+    ok("新入口从当前校对稿重跑",
+       "$('#btnReapplyTerms').onclick = ()=>runReclean(true);" in web)
 
     print("[前端：异常响应绝不清空字幕]")
     ok("检查 HTTP 状态 / error / cues 是否为数组",
@@ -73,7 +84,7 @@ def main():
     ok("422 的 detail 数组能取出 msg",
        "Array.isArray(d.detail)" in web and "x.msg" in web)
     ok("失败时明确告知字幕保持原样", "字幕保持原样" in web)
-    ok("失败时状态标红", "setStatus('重新清理失败：' + why, 'err')" in web)
+    ok("失败时状态标红", "setStatus(label + '失败：' + why, 'err')" in web)
     ok("失败分支直接 return，不往下改 state.cues",
        re.search(r"if\(!r\.ok \|\| d\.error \|\| !Array\.isArray\(d\.cues\)\)\{"
                  r"[\s\S]{0,600}?return;\s*\}", web) is not None)
@@ -89,8 +100,8 @@ def main():
     ok("suggestions 用空数组兜底", "renderTips(d.suggestions || [])" in web)
     ok("changed 不会显示 undefined", "d.changed || 0" in web)
     ok("整个请求包在 try/catch 里",
-       "}catch(e){" in web and "重新清理失败：' + why" in web)
-    ok("成功才写历史快照", web.find("snapshot('重新清理')") > assign_at)
+       "}catch(e){" in web and "label + '失败：' + why" in web)
+    ok("成功才写历史快照", web.find("snapshot(label)") > assign_at)
 
     print("[drawCues 纵深防御]")
     ok("非数组时不再直接读 length",

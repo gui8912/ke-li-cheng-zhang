@@ -378,8 +378,9 @@
   .tin:focus{outline:none;border-color:var(--primary);background:var(--field);color:var(--text)}
   .cue.active .tin{color:var(--warn)}
   .times .arrow{color:var(--faint);font-size:var(--fs-11)}
-  .times .diff{font-size:var(--fs-11);color:var(--warn-fg);border:1px solid var(--note-line);
+  .times .diff,.times .suspect{font-size:var(--fs-11);color:var(--warn-fg);border:1px solid var(--note-line);
                border-radius:var(--r-6);padding:0 3px;background:var(--note-bg);cursor:help}
+  /* 【新增 v2.13】存疑句：只加提示徽标，不改一个字、不影响时间轴 */
   .cue.dirty .times::after{content:"●";color:var(--primary);margin-left:2px;font-size:var(--fs-11)}
   .cue.low{box-shadow:inset 2px 0 0 var(--warn)}
   .issue .ops button{min-height:26px}
@@ -709,6 +710,9 @@
       <div class="sep"></div>
       <button id="btnTerms">编辑口语词</button>
       <button id="btnReclean" disabled>重新清理</button>
+      <!-- 【新增 v2.13】改完词表后从「当前校对稿」重跑，保留手工修改；
+           「重新清理」仍从原始识别稿重跑、会覆盖手工修改，两者用途不同 -->
+      <button id="btnReapplyTerms" disabled title="用当前词表重跑这份校对稿：保留手工修改，只更新术语/口语规则。区别于「重新清理」（从原始识别稿重跑、会覆盖手工修改）">按新词表重跑当前稿</button>
       <!-- 【新增 v1.6】逐条对照：这次清理到底删了/改了什么 -->
       <button id="btnCleanDiff" disabled title="查看这次清理逐条改了什么（原文 vs 清理后 + 变更类型）">清理明细</button>
       <button id="btnQC" disabled title="按 Netflix / EBU 标准检查阅读速度与时轴">体检</button>
@@ -2375,10 +2379,12 @@ function fillLlmState(r){
   llmState.tail = r.tail || '';
   llmState.audit = r.audit || {};
   llmState.diff = r.diff || [];
+  llmState.provenance = r.provenance || null;   // 【新增 v2.13】出处核验明细
   llmState.model = r.model || '';
   llmState.elapsed = r.elapsed || 0;
   llmState.blocked = r.blocked || [];
   llmState.usage = r.usage || null;
+  llmState.usageTotal = r.usage_total || null;   // 【新增 v2.13】累计用量看板
   llmState.chunks = r.chunks || 1;
   llmState.tailRestored = r.tail_restored || 0;
 }
@@ -2469,10 +2475,12 @@ $('#btnRevLlm').onclick = async ()=>{
     llmState.tail = d.tail || '';
     llmState.audit = d.audit || {};
     llmState.diff = d.diff || [];
+    llmState.provenance = d.provenance || null;   // 【新增 v2.13】出处核验明细
     llmState.model = d.model || '';
     llmState.elapsed = d.elapsed || 0;
     llmState.blocked = d.blocked || [];
     llmState.usage = d.usage || null;          // 【新增 v2.2】云端 token / 费用
+    llmState.usageTotal = d.usage_total || null;   // 【新增 v2.13】累计用量看板
     llmState.chunks = d.chunks || 1;
     llmState.tailRestored = d.tail_restored || 0;
     if(d.finished_at) localStorage.setItem('llmResultSeen', String(d.finished_at));
@@ -2532,18 +2540,28 @@ function renderLlmPreview(){
 
   const list = $('#llmDiff'); list.innerHTML = '';
   const ops = (llmState.diff || []).filter(o=>o.op !== 'equal');
+  /* 【新增 v2.13】出处核验可视化（借鉴 vsum「每条要点都能回到原文」）。
+     讲稿是整句改写，不能像抽取式摘要那样硬要求子串命中，所以只把
+     "整句找不到原文依据"和"凭空新增数字/条款号"标出来供人复核，
+     不自动删改任何一个字。 */
+  const pv = llmState.provenance || {};
+  const unver = Array.isArray(pv.unverified) ? pv.unverified : [];
+  const facts = (Array.isArray(pv.added_numbers) ? pv.added_numbers.length : 0)
+              + (Array.isArray(pv.added_clauses) ? pv.added_clauses.length : 0);
   if(!ops.length){
     list.innerHTML = '<div class="learn-empty">没有差异，模型没有改动文字。</div>';
   }else{
     for(const o of ops){
       const b = (o.before || '').trim(), a = (o.after || '').trim();
+      const suspicious = o.op === 'insert' ||
+        (!!a && unver.some(s => s && s.slice(0, 10) && a.indexOf(s.slice(0, 10)) >= 0));
       const row = document.createElement('div');
       row.className = 'learn-item';
       const pair = document.createElement('span');
       pair.className = 'pair';
       pair.innerHTML = `<span class="${b ? 'old' : 'arrow'}">${esc(b || '（空）')}</span>`
         + '<span class="arrow">→</span>'
-        + `<span class="${a ? 'new' : 'old plain'}">${esc(a || '（删除）')}</span>`;
+        + `<span class="${a ? 'new' : 'old plain'}"${suspicious ? ' title="⚠ 这句在原文中找不到依据，请人工复核"' : ''}>${suspicious ? '⚠ ' : ''}${esc(a || '（删除）')}</span>`;
       const kind = document.createElement('span');
       kind.className = 'kind';
       kind.textContent = {replace:'改写', insert:'新增', delete:'删除'}[o.op] || o.op;
@@ -2551,15 +2569,25 @@ function renderLlmPreview(){
       list.appendChild(row);
     }
   }
+  const pvNote = (unver.length || facts)
+    ? ` · 出处核验：${unver.length} 句无原文依据${facts ? ' / 疑似新增 ' + facts + ' 处' : ''}`
+    : '';
   $('#llmDiffMeta').textContent =
-    `共 ${ops.length} 处改动 · ${llmState.out.length} 字`;
+    `共 ${ops.length} 处改动 · ${llmState.out.length} 字${pvNote}`;
 
   $('#llmFull').textContent = llmState.out;
   const u = llmState.usage && llmState.usage.usage;
   const cost = llmState.usage ? ` · ${u.prompt_tokens + u.completion_tokens} token`
       + ` · 约 ¥${Number(llmState.usage.cost_cny || 0).toFixed(4)}` : '';
+  /* 【新增 v2.13】本次之外再带一行累计账：换一节课、刷新页面也看得到
+     这个月花了多少。数据来自 usage_ledger，只有统计数字，没有正文/Key。 */
+  const tot = llmState.usageTotal;
+  const totalTxt = (tot && tot.records)
+    ? ` · 累计 ${tot.records} 次 / ${tot.total_tokens} token / 约 ¥${Number(tot.cost_cny || 0).toFixed(4)}`
+      + ` · 本月 ¥${Number(tot.month_cost_cny || 0).toFixed(4)}`
+    : '';
   $('#llmSub').textContent =
-    `${llmState.model} · ${llmState.elapsed}s · ${llmState.src.length} → ${llmState.out.length} 字${cost}`;
+    `${llmState.model} · ${llmState.elapsed}s · ${llmState.src.length} → ${llmState.out.length} 字${cost}${totalTxt}`;
 
   // 从 audit 实时重算，而不是用后端给的 blocked：
   // 「补回末句」会在前端改 audit，后端那份就过期了
@@ -3037,6 +3065,7 @@ function renderResult(res){
   renderTips([]);                         // 新结果，清掉上一轮的建议
   // 先把按钮放开，再做历史记账 —— 记账出问题也不能挡住主流程
   $('#btnReclean').disabled = false;
+  $('#btnReapplyTerms').disabled = false;   // 【新增 v2.13】按新词表重跑当前稿
   // 【新增 v1.6】清理明细：旧任务也能点开（弹窗里说明「重新清理可生成」）
   $('#btnCleanDiff').disabled = false;
   $('#btnSave').disabled = false;
@@ -3101,7 +3130,7 @@ function beginLive(){
   const hint = $('#liveHint');
   if(hint) hint.textContent = ($('#clean') && $('#clean').checked
     ? '已按术语表 / 口语表校正' : '未启用口语清理') + ' · 只读';
-  ['btnSave','btnReclean','btnDownload','btnToRevise','btnQC','btnAlign','btnCleanDiff']
+  ['btnSave','btnReclean','btnReapplyTerms','btnDownload','btnToRevise','btnQC','btnAlign','btnCleanDiff']
     .forEach(id=>{ const b = $('#'+id); if(b) b.disabled = true; });
   setSaveState('', '');
 }
@@ -3517,6 +3546,27 @@ function applyTimeEdit(inp, i, key){
   drawWave();
 }
 
+/* 【新增 v2.13】存疑句标记（借鉴 vsum 的「低置信 ⚠」与 video-digest 的
+   幻觉短语过滤，按本项目条件适配）。
+   本项目的 Qwen3-ASR / Paraformer 都不返回 avg_logprob 之类的置信度，
+   不能凭空造一个概率冒充模型打分，所以改用确定性规则挑出「最值得人工
+   复核」的句子。只加提示徽标，不改任何一个字、不动时间轴；与后端清理层
+   （terms/ rules/ prompts/）完全无关，领域用语策略一个字符都没碰。 */
+const SUSPECT_PHRASES = /(谢谢观看|请不吝点赞|字幕由|字幕组|本视频由|欢迎订阅|点赞关注|oh\s+oh|uh\s+oh)/i;
+/* 只放「简体文本里不会出现」的繁体专用字；像「可」「量」「系」这类
+   简繁同形的字刻意不放，否则正常句子会被大面积误报。 */
+const SUSPECT_TRAD = /[體國藥監條檢驗規範設備註冊許證數據標質風險準線產業審評價]/;
+const SUSPECT_REPEAT = /(.)\1{3,}/;
+function suspectReason(text){
+  const t = String(text || '');
+  const why = [];
+  if(SUSPECT_PHRASES.test(t)) why.push('疑似静音/片尾幻觉');
+  if(SUSPECT_TRAD.test(t)) why.push('疑似繁体字混入');
+  if(SUSPECT_REPEAT.test(t)) why.push('疑似重复字');
+  if(t.length > 120 && !/[。！？；，,.!?;]/.test(t)) why.push('疑似分句失败');
+  return why;
+}
+
 function drawCues(){
   const box = $('#cueList');
   box.innerHTML = '';
@@ -3566,6 +3616,17 @@ function drawCues(){
       b.title = '识别原文：' + (c.asr_text || '（无）');
       times.appendChild(b);
       row.classList.add('low');
+    }
+    // 【新增 v2.13】存疑句徽标：title 里写清原因，hover 即可看，纯提示
+    if(!state.liveMode){
+      const why = suspectReason(c.text);
+      if(why.length){
+        const s = document.createElement('span');
+        s.className = 'suspect';
+        s.textContent = '⚠';
+        s.title = '存疑：' + why.join('、') + '（仅提示，未改动文字）';
+        times.appendChild(s);
+      }
     }
 
     const x = document.createElement('div');
@@ -4006,19 +4067,32 @@ function renderTips(list){
   box.hidden = false;
 }
 
-$('#btnReclean').onclick = async ()=>{
-  if(!state.raw.length){ toast('没有原始字幕'); return; }
-  // 重新清理是从原始字幕重跑，会覆盖手工修改 —— 先明确告知
-  const edited = state.cues.some((c, i)=> !state.raw[i] || c.text !== state.raw[i].text);
-  if(edited && !confirm('校对区已有手工修改。\n重新清理会用原始字幕重跑，这些修改会被覆盖（之后可按 Ctrl+Z 撤销）。\n确定继续吗？')) return;
-  setStatus('重新清理中…','run');
+/* 【新增 v2.13】两个清理入口共用一个实现，区别只在「从哪份稿子出发」：
+   · fromCurrent=false（「重新清理」）：从 state.raw 原始识别稿重跑，会覆盖
+     手工修改，所以必须先确认；
+   · fromCurrent=true （「按新词表重跑当前稿」）：从 state.cues 当前校对稿
+     重跑，手工修改保留。后端 /api/reclean 只处理传进去的 cues，零改动。
+   参考 sublocal 的「词表改动后对已有稿重新应用」，但这里仍跑完整清理规则，
+   不绕开 rules/filler_words.json 里「我们 / 咱们」无条件删除的硬命令。 */
+async function runReclean(fromCurrent){
+  const source = fromCurrent ? state.cues : state.raw;
+  if(!Array.isArray(source) || !source.length){
+    toast(fromCurrent ? '没有可重跑的字幕' : '没有原始字幕'); return;
+  }
+  if(!fromCurrent){
+    // 重新清理是从原始字幕重跑，会覆盖手工修改 —— 先明确告知
+    const edited = state.cues.some((c, i)=> !state.raw[i] || c.text !== state.raw[i].text);
+    if(edited && !confirm('校对区已有手工修改。\n重新清理会用原始字幕重跑，这些修改会被覆盖（之后可按 Ctrl+Z 撤销）。\n\n若只想让新词表生效、保留手工修改，请改用「按新词表重跑当前稿」。')) return;
+  }
+  const label = fromCurrent ? '按新词表重跑当前稿' : '重新清理';
+  setStatus(label + '中…','run');
   const fd = new FormData();
   /* 【修复 v2.12-p6】历史任务走「任务 → 打开」载入时 state.fileId = null，
      而 /api/reclean 把 file_id 声明成必填 Form，空串也会被判 missing → HTTP 422。
      后端其实没用到这个字段，但给个非空兜底值，老版本服务也能直接通过，
      不用等重启。优先用真实 fileId，其次 taskId / stem。 */
   fd.append('file_id', state.fileId || state.taskId || state.stem || 'reclean');
-  fd.append('cues_json', JSON.stringify(state.raw));
+  fd.append('cues_json', JSON.stringify(source));
   // 【新增 v1.4】重新清理同样遵守数字规整开关
   fd.append('itn', $('#itn').checked ? 'true' : 'false');
   // 【新增 v1.5】同样遵守术语修复开关
@@ -4035,25 +4109,29 @@ $('#btnReclean').onclick = async ()=>{
       const why = d.error || (Array.isArray(d.detail)
         ? d.detail.map(x=>x.msg || '').join('；')
         : String(d.detail || `HTTP ${r.status}`));
-      setStatus('重新清理失败：' + why, 'err');
-      toast('重新清理失败，字幕保持原样：' + why);
+      setStatus(label + '失败：' + why, 'err');
+      toast(label + '失败，字幕保持原样：' + why);
       console.warn('重新清理被拒绝：', r.status, d);
       return;
     }
     state.cues = d.cues; drawCues(); state.dirty = true;
     // 【新增 v1.6】重新清理会重算逐条变更，直接刷新明细
     state.cueChanges = Array.isArray(d.diffs) ? d.diffs : [];
-    snapshot('重新清理');
+    snapshot(label);
     renderTips(d.suggestions || []);
-    setStatus('重新清理完成','done');
+    setStatus(label + '完成','done');
     const tip = (d.suggestions && d.suggestions.length) ? `，另有 ${d.suggestions.length} 条待你判断` : '';
-    toast(`已按新词表清理，${d.changed || 0} 句有变化${tip}`);
+    toast(fromCurrent
+      ? `已按新词表重跑当前稿，${d.changed || 0} 句有变化（手工修改保留）${tip}`
+      : `已按新词表清理，${d.changed || 0} 句有变化${tip}`);
   }catch(e){
     const why = (e && e.message) ? e.message : String(e);
-    setStatus('重新清理失败：' + why, 'err');
-    toast('重新清理失败，字幕保持原样：' + why);
+    setStatus(label + '失败：' + why, 'err');
+    toast(label + '失败，字幕保持原样：' + why);
   }
-};
+}
+$('#btnReclean').onclick = ()=>runReclean(false);
+$('#btnReapplyTerms').onclick = ()=>runReclean(true);
 
 /* ---------- 保存 / 导出 ---------- */
 $('#btnSave').onclick = ()=>doSave(true);
@@ -4299,6 +4377,18 @@ async function restoreEditState(){
     if(useMirror) pushMirror();
     return true;
   }
+  /* 【新增 v2.13】不抢占正在阅读 / 编辑的内容（借鉴 video-parser「完成任务
+     加入可查看的新版本，不抢占正在阅读的内容」）。后台任务完成、切换任务
+     或页面恢复时，若当前页已有未保存改动且与另一处版本不同，先保留当前页，
+     把对方版本挂到 editConflict，由「保存」时的人决定载入还是覆盖。 */
+  if(state.dirty && !cuesSame(src.cues, state.cues)){
+    state.editConflict = srvExists ? d : null;
+    state.editRev = srvExists ? (d.revision || 0) : 0;
+    state.editSavedAt = src.saved_at || 0;
+    setSaveState('另一处版本未载入','warn');
+    toast('检测到另一处版本，已保留你正在编辑的内容；点「保存」可选择载入或覆盖');
+    return true;
+  }
   state.cues = src.cues;
   if(src.mode === 'raw' || src.mode === 'clean') state.mode = src.mode;
   state.dirty = false;
@@ -4330,7 +4420,7 @@ function resolveEditConflict(){
   const overwrite = confirm(
     `这个课件在另一处（另一个标签页 / 窗口）已经保存过：修订 ${c.revision || '?'} · ${when}。\n\n`
     + '点「确定」＝用当前页面的内容覆盖它；\n'
-    + '点「取消」＝放弃当前页面的修改，载入另一处的版本。');
+    + '点「取消」＝载入另一处的版本（当前内容会先自动备份，按 Alt+Z 可取回）。');
   if(overwrite){
     state.editConflict = null;
     state.editRev = 0;                 // 强制覆盖：不再带 base_revision
@@ -4339,6 +4429,18 @@ function resolveEditConflict(){
     setTimeout(()=>doSave(true), 0);
     return;
   }
+  /* 【新增 v2.13】原来「取消」直接把当前页未保存的修改丢掉。参考
+     fedeblock/subtitle-studio「拒绝合并但保留文本供复制」：先落 localStorage
+     并尝试复制到剪贴板，再载入对方版本；Alt+Z 随时取回，绝不静默丢稿。 */
+  const discarded = JSON.parse(JSON.stringify(state.cues || []));
+  try{
+    localStorage.setItem('asrEditDiscarded:' + (editMirrorKey() || 'default'),
+      JSON.stringify({cues:discarded, stem:state.stem || '', at:Date.now()}));
+  }catch(e){}
+  try{
+    if(navigator.clipboard && navigator.clipboard.writeText)
+      navigator.clipboard.writeText(discarded.map(x=>x.text).join('\n')).catch(()=>{});
+  }catch(e){}
   state.cues = c.cues;
   if(c.mode === 'raw' || c.mode === 'clean') state.mode = c.mode;
   state.editRev = c.revision || 0;
@@ -4349,8 +4451,31 @@ function resolveEditConflict(){
   snapshot('载入另一处的版本', {autosave:false});
   drawWave();
   markEditSaved(c);
-  toast('已载入另一处的版本（修订 ' + (c.revision || '?') + '）');
+  toast('已载入另一处的版本（修订 ' + (c.revision || '?') + '）· 当前修改已备份，按 Alt+Z 取回');
 }
+
+/* 【新增 v2.13】取回上一次「载入另一处版本」时放弃的修改。
+   不占界面空间，快捷键触发；取回后只改内存并标脏，是否保存仍由人决定。 */
+function recoverDiscardedEdit(){
+  const k = 'asrEditDiscarded:' + (editMirrorKey() || 'default');
+  let d = null;
+  try{ d = JSON.parse(localStorage.getItem(k) || 'null'); }catch(e){}
+  if(!d || !Array.isArray(d.cues) || !d.cues.length){
+    toast('没有可取回的备份'); return;
+  }
+  state.cues = d.cues;
+  state.dirty = true;
+  clearTimeout(state.saveTimer);
+  drawCues(); drawWave();
+  snapshot('取回上次放弃的修改');
+  setSaveState('未保存','dirty');
+  toast(`已取回 ${d.cues.length} 句（记得点保存）`);
+}
+window.addEventListener('keydown', e=>{
+  if(e.altKey && !e.ctrlKey && !e.metaKey && (e.key === 'z' || e.key === 'Z')){
+    e.preventDefault(); recoverDiscardedEdit();
+  }
+}, true);
 
 function scheduleSave(){
   if(state.demo || state.liveMode || !state.stem || !state.cues.length) return;
