@@ -204,7 +204,11 @@ def main():
     ok("run_pipeline 自动建缓存", "SC.fingerprint" in tr and "resume: bool = True" in tr)
     ok("默认不传缓存时零回归", "cache=None" in tr and "cache, resume_info = None, None" in tr)
     ok("缓存只存识别原文+时间戳", "_cache_payload" in tr and "out_ts" in tr)
-    ok("health 版本 2.14", '"version": "2.14"' in srv)
+    # 【修改 v2.15】版本号不再写死，改成「不低于 2.14」，避免每次升级都挂
+    _hv = srv.split('"version": "', 1)[1].split('"', 1)[0]
+    _hp = _hv.split(".")
+    ok("health 版本 ≥ 2.14", len(_hp) >= 2
+       and (int(_hp[0]), int(_hp[1])) >= (2, 14), _hv)
     for flag in ("slice_resume", "ocr_terms", "wave_marks"):
         ok(f"health 标记 {flag}", f'"{flag}": True' in srv)
     for ep in ("/api/slices", "/api/ocr/videos", "/api/ocr/status",

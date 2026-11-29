@@ -1688,7 +1688,7 @@ def save_terms(payload: dict):
 @app.post("/api/reclean")
 def reclean(file_id: str = Form(""), cues_json: str = Form(...),
             itn: bool = Form(True), termfix: bool = Form(True),
-            termfix_auto: bool = Form(True)):
+            termfix_auto: bool = Form(True), locks_json: str = Form("")):
     """用当前口语词表重新清理一份字幕（输入是前端当前的原始 cues）。
 
     【修复 v2.12-p6】file_id 原来写成 Form(...) 必填，但本端点根本不用它；
@@ -1699,6 +1699,13 @@ def reclean(file_id: str = Form(""), cues_json: str = Form(...),
     【修改 v1.8】由 async def 改成 def：清理是纯 CPU 计算，几千条字幕要
     跑一两秒。放在 async def 里会占住唯一的事件循环，这期间首页、任务轮询、
     截图请求全部排队——FastAPI 会把 def 端点丢进线程池，不挡事件循环。
+
+    【新增 v2.15】句级锁（借鉴 OnseiCraft 的 E1 句级锁）：
+    前端把「原始识别文本 → 人工修改后的文本」作为 locks 传进来。清理到某一
+    行时，若原文与锁的键完全一致，就直接用人工版本，跳过清理规则。
+    以前「重新清理」会用原始稿重跑并覆盖手工修改，只能靠 Ctrl+Z 救回来；
+    现在人工改过的句子默认原样保留。锁按**整句精确匹配**，不做模糊匹配——
+    宁可不锁，也不能把改好的句子错套到另一行上。
     """
     # modified: 原来直接 json.loads，非法 JSON 会 500；这里统一兜成 400
     try:
@@ -1713,13 +1720,31 @@ def reclean(file_id: str = Form(""), cues_json: str = Form(...),
                          itn=itn,                # 【新增 v1.4】受限数字规整
                          termfix=termfix,        # 【新增 v1.5】简称膨胀 + 漏字补全
                          termfix_auto=termfix_auto)
+    # 【新增 v2.15】解析句级锁；格式错就当没有锁，绝不让它挡住清理
+    locks = {}
+    if locks_json:
+        try:
+            raw_locks = json.loads(locks_json)
+            items = raw_locks.items() if isinstance(raw_locks, dict) else [
+                (it.get("orig"), it.get("fixed")) for it in (raw_locks or [])
+                if isinstance(it, dict)]
+            locks = {str(k): str(v) for k, v in items if k and v}
+        except (ValueError, TypeError, AttributeError):
+            locks = {}
     out, hit, tips, seen = [], 0, [], set()      # modified: 去重从 O(n²) 列表查改成 set
     diffs = []                                   # 【新增 v1.6】逐条变更，供 diff 预览
+    locked = 0                                   # 【新增 v2.15】命中句级锁的行数
     for c in cues:
         if not isinstance(c, dict):
             continue
         before = str(c.get("text") or "")
-        new, changes, _ = cleaner.clean(before)
+        if before in locks:
+            new, changes = locks[before], []
+            locked += 1
+            diffs.append({"idx": c.get("idx"), "before": before, "after": new,
+                          "changes": ["句级锁·保留人工修改"]})
+        else:
+            new, changes, _ = cleaner.clean(before)
         if changes:
             hit += 1
             diffs.append({"idx": c.get("idx"), "before": before, "after": new,
@@ -1729,8 +1754,17 @@ def reclean(file_id: str = Form(""), cues_json: str = Form(...),
                 seen.add(s)
                 tips.append(s)
         out.append({**c, "text": new})
+    # 【新增 v2.15】空字幕门禁：拿清理前的原文重建「应有行」逐行对账。
+    # 原文有实质内容、清理后却空了 → 列进 dropped；原文只有语气词 → 合理删除。
+    valid = [c for c in cues if isinstance(c, dict)]
+    gate = CT.gate_empty(valid, out)
+    if gate["verdict"] in ("drift", "broken"):
+        print(f"[reclean] 空字幕门禁：{gate['verdict']}，"
+              f"{len(gate['dropped'])}/{gate['total']} 行被删空", flush=True)
     return {"cues": out, "changed": hit, "suggestions": tips[:60],
-            "diffs": diffs}      # 【新增 v1.6】
+            "diffs": diffs,      # 【新增 v1.6】
+            "gate": gate,        # 【新增 v2.15】清理对账结果
+            "locked": locked}    # 【新增 v2.15】命中句级锁、原样保留的行数
 
 
 @app.post("/api/save")
@@ -1974,7 +2008,7 @@ def api_health():
     这里不会被 CPU 任务阻塞。
     """
     running = [t for t in TASKS.values() if t.get("status") == "running"]
-    return {"ok": True, "version": "2.14",      # 【修改 v2.14】分片续传 / OCR 挖专名 / 波形打点
+    return {"ok": True, "version": "2.15",      # 【修改 v2.15】匹配率 / 三档 / 空字幕门禁 / 句级锁
             # 【新增 v2.12-p9】前端据此确认服务端是否已支持编辑态落盘。
             # 静态页会先于服务重启更新，没有这个标记时前端退回只写导出稿。
             "edit_state": True,
@@ -2664,6 +2698,13 @@ def api_align(payload: dict):
     out_srt = OUT / f"{stem}.aligned.srt"
     _atomic_write(out_srt, cues_to_srt(cues))
     res["srt"] = str(out_srt)
+    # 【新增 v2.15】对齐报告落盘：三档统计 + 建议先查的行，事后可复核
+    try:
+        rep_path = OUT / f"{stem}.align.report.md"
+        _atomic_write(rep_path, res.get("report") or "")
+        res["report_path"] = str(rep_path)
+    except OSError:
+        pass
     return res
 
 

@@ -783,5 +783,115 @@ def main():
     print(f"输出目录：{outdir}")
 
 
+# ─────────── 【新增 v2.15】空字幕门禁：清理后逐行对账 ───────────
+# 借鉴 OnseiCraft 的 `empty` 门禁（"拿 ASR 确定性重建应有行，逐行对成品"）。
+#
+# 为什么需要它
+# ────────────
+# 清理规则一旦抽风（词表误标、正则吃掉整句），整条字幕会被删空。以前这种行
+# 在 kept 里被静默跳过：屏幕上少了一句，没有任何提示，事后也无法判断是
+# 「本来就只有语气词」还是「被规则误删」。
+#
+# 做法
+# ────
+# 不猜空行的角色，而是拿**清理前的原文**重建「这一行本该有内容」，再对账：
+# - 原文去掉标点与纯填充词后仍有实质内容，清理后却空了 → 记一条 dropped；
+# - 原文本来就只剩「嗯 / 啊 / 对」这类填充词 → 合理删除，不计缺陷。
+#
+# 漂移守卫（OnseiCraft 的实测经验：真缺陷是零星几行，版本漂移是整轨成片对不上）
+# - 缺失率 > 50%：判 broken（配置/版本问题，不是零星误删）
+# - 缺失率 > 3% 且 ≥ 5 行：判 drift（只报告，不当成逐条缺陷去修）
+# - 其余：判 loss（零星真缺陷，逐条列出）
+GATE_DRIFT_RATE = 0.03
+GATE_DRIFT_MIN = 5
+GATE_BROKEN_RATE = 0.5
+# 纯应答：去掉填充词后只剩这些字，删空属于合理（课堂上的「好 / 对 / 是」）
+GATE_ANSWER_CHARS = set("好对是行可以没错明白收到")
+# 纯虚词：判断「还剩不剩实质内容」时一并剥掉，避免「好的」剩个「的」被当成内容
+GATE_PARTICLES = set("的了着过吧呢嘛啊呀哦啦咯哈嘿噢喔")
+
+
+def _gate_text(x) -> str:
+    if isinstance(x, dict):
+        return str(x.get("text") or "")
+    return str(x or "")
+
+
+def _gate_idx(x, fallback):
+    if isinstance(x, dict) and x.get("idx") is not None:
+        return x.get("idx")
+    return fallback
+
+
+def _substantive(text: str, fillers: set) -> str:
+    """去掉标点与纯填充词后剩下的实质内容；空串表示「本来就该删」。"""
+    t = "".join(c for c in str(text or "") if c not in _PUNCT)
+    for w in sorted(fillers, key=len, reverse=True):
+        if w:
+            t = t.replace(w, "")
+    t = "".join(c for c in t if c not in GATE_PARTICLES)
+    return t.strip()
+
+
+def gate_empty(before, after, fillers=None) -> dict:
+    """清理前后逐行对账，返回门禁结论。
+
+    before / after 可以是 [{"idx","text"}]，也可以是纯字符串列表。
+    after 比 before 短（清理时整行被丢弃）也按 idx 对齐，不会错位。
+    """
+    before, after = list(before or []), list(after or [])
+    if fillers is None:
+        try:
+            rules = load_rules(BASE / "rules" / "filler_words.json")
+            fillers = set()
+            for g in (rules.get("groups") or {}).values():
+                fillers.update(g.get("words") or [])
+        except Exception:
+            fillers = set()
+
+    # 建 after 的 idx → 文本索引；没有 idx 就按位置
+    by_idx = {}
+    for i, a in enumerate(after):
+        by_idx[_gate_idx(a, i)] = _gate_text(a)
+
+    expected, dropped = 0, []
+    for i, b in enumerate(before):
+        idx = _gate_idx(b, i)
+        new = by_idx.get(idx)
+        if new is None and len(after) != len(before) and idx not in by_idx:
+            new = ""                     # 这一行在清理时被整行丢掉
+        elif new is None:
+            new = ""
+        if str(new).strip("，。、；：？！,.;:?! \t"):
+            continue                     # 清理后还有内容，不算空
+        orig = _gate_text(b)
+        sub = _substantive(orig, fillers)
+        # 原文只有语气词 / 纯应答（好、对、是）→ 删得对，不算缺陷
+        if not sub or (len(sub) <= 2 and set(sub) <= GATE_ANSWER_CHARS):
+            expected += 1
+            continue
+        dropped.append({"idx": idx, "before": orig[:80]})
+
+    # 分母排除「本来就该删」的行：否则满屏语气词会把缺失率稀释成 0
+    effective = max(1, len(before) - expected)
+    rate = len(dropped) / effective
+    if not dropped:
+        verdict = "clean"
+    elif rate > GATE_BROKEN_RATE:
+        verdict = "broken"
+    elif rate > GATE_DRIFT_RATE and len(dropped) >= GATE_DRIFT_MIN:
+        verdict = "drift"
+    else:
+        verdict = "loss"
+    return {
+        "ok": not dropped,
+        "verdict": verdict,
+        "total": len(before),
+        "expected": expected,           # 原文只有语气词、删得对的行数
+        "dropped": dropped,             # 原文有实质内容、却被删空的行
+        "rate": round(rate, 4),
+    }
+
+
 if __name__ == "__main__":
     main()

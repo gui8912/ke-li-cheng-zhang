@@ -1167,11 +1167,27 @@ def run_pipeline(src: Path, model_key: str = "paraformer", do_clean: bool = True
         clean_srt = outdir / f"{stem}.clean.srt"
         clean_srt.write_text(ct.build_srt(kept), encoding="utf-8")
 
+        # 【新增 v2.15】空字幕门禁：拿清理前的 cues 重建应有行，逐行对账。
+        # 以前被删空的行在 kept 里静默消失，屏幕上少一句却没有任何提示。
+        before = [{"idx": c["idx"], "text": " ".join(c["lines"])} for c in cues_in]
+        after = [{"idx": k["idx"], "text": " ".join(k["lines"])} for k in kept]
+        gate = ct.gate_empty(before, after)
+        if gate["verdict"] != "clean":
+            log(f"清理对账：{gate['verdict']}，{len(gate['dropped'])} 行原文有内容却被删空")
+
         rep = [f"# 清洗报告 · {src.name}", "",
                f"- 原始字数：{out['chars']}",
                f"- 清洗后字数：{sum(len(x) for x in doc)}",
                f"- 改动句子：{len(rows)}", "",
-               "## 逐条变更", "",
+               "## 空字幕对账", "",
+               "- 结论：" + {"clean": "正常", "loss": "有零星误删",
+                              "drift": "疑似版本漂移（只报告）",
+                              "broken": "大面积删空（先查配置）"}[gate["verdict"]],
+               f"- 原文只有语气词、删得对：{gate['expected']} 行",
+               f"- 原文有内容却被删空：{len(gate['dropped'])} 行"]
+        for d in gate["dropped"][:30]:
+            rep.append(f"  - 第 {d['idx']} 条：{str(d['before']).replace('|', chr(92) + '|')}")
+        rep += ["", "## 逐条变更", "",
                "| 原文 | 清洗后 | 变更 | 告警 |", "|---|---|---|---|"]
         for orig, new, changes, warns in rows:
             c = "；".join(f"{a[0]}:{a[1]}" for a in changes) or "—"
@@ -1189,6 +1205,8 @@ def run_pipeline(src: Path, model_key: str = "paraformer", do_clean: bool = True
             "report_text": "\n".join(rep),
             # 【新增 v1.6】逐条变更（原文 / 清理后 / 变更类型），界面据此做 diff 预览
             "cue_changes": cue_changes,
+            # 【新增 v2.15】空字幕对账结论
+            "gate": gate,
         })
         log(f"口语清理完成：{len(cues_in)}→{len(kept)} 条")
 

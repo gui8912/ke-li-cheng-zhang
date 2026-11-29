@@ -25,6 +25,12 @@
 ────
 key 由「源文件身份 + 模型 + 语言 + 切片参数 + 热词」算出，任何一项变了就
 另起一份缓存，不会把两节课的结果拼在一起。
+
+【修改 v2.15】源文件身份从「名称 + 字节数 + mtime」换成**采样内容哈希**
+（借鉴 coro 的内容寻址缓存）：把同一个课件从网盘同步一次、复制一份、
+或者只是被备份软件 touch 了一下，mtime 就变了，以前整份缓存全废、长课
+从头再跑一小时。现在只认内容：首 / 中 / 尾各取 1MB 做 SHA-1，
+1.4GB 的课也只要几十毫秒。mtime 仍写进 _meta 供排查，但**不进 key**。
 """
 
 from __future__ import annotations
@@ -40,24 +46,45 @@ from pathlib import Path
 BASE = Path(__file__).resolve().parent
 ROOT = BASE / "out" / "_slices"
 
-VERSION = 1
+VERSION = 2             # 【修改 v2.15】指纹口径变了，旧缓存自动失效
 MAX_AGE_DAYS = 30       # 只清超过 30 天的缓存目录
 MAX_DIRS = 60           # 最多留 60 节课的缓存，超出按时间淘汰
+SAMPLE_BYTES = 1 << 20  # 采样哈希每段 1MB
+
+
+def _content_hash(src, sample: int = SAMPLE_BYTES) -> str:
+    """首 / 中 / 尾各采 1MB 算 SHA-1；读不到文件时返回空串（退回 mtime 口径）。"""
+    try:
+        size = os.path.getsize(src)
+        h = hashlib.sha1()
+        h.update(str(size).encode("ascii"))
+        with open(src, "rb") as f:
+            for off in (0, max(0, size // 2 - sample // 2), max(0, size - sample)):
+                f.seek(off)
+                h.update(f.read(sample))
+        return h.hexdigest()[:16]
+    except OSError:
+        return ""
 
 
 def fingerprint(src, model_key: str, language: str,
                 chunk_sec: float, expand_sec: float,
                 hotword: str = "", backend: str = "") -> str:
-    """算缓存 key。源文件身份用 名称+字节数+mtime_ns，比读全文件快得多。
+    """算缓存 key。源文件身份优先用内容哈希，拿不到才退回 mtime。
 
     【新增 v2.14】热词表也进指纹：Paraformer 的 hotword 会改变识别结果，
     用户改完词表后重跑同一节课必须重新识别，不能拿旧片冒充新片。
+    【修改 v2.15】内容哈希让「只改了 mtime」的同一份文件继续命中缓存。
     """
+    chash = _content_hash(src)
     try:
         st = Path(src).stat()
-        identity = f"{Path(src).name}|{st.st_size}|{st.st_mtime_ns}"
+        if chash:
+            identity = f"{Path(src).name}|{st.st_size}|{chash}"
+        else:
+            identity = f"{Path(src).name}|{st.st_size}|{st.st_mtime_ns}"
     except OSError:
-        identity = str(src)
+        identity = f"{Path(src).name}|{chash or src}"
     raw = "|".join([
         str(VERSION), identity, str(model_key or ""), str(language or ""),
         f"{float(chunk_sec):.3f}", f"{float(expand_sec):.3f}",

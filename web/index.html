@@ -380,6 +380,8 @@
   .times .arrow{color:var(--faint);font-size:var(--fs-11)}
   .times .diff,.times .suspect{font-size:var(--fs-11);color:var(--warn-fg);border:1px solid var(--note-line);
                border-radius:var(--r-6);padding:0 3px;background:var(--note-bg);cursor:help}
+  /* 【新增 v2.15】存疑分档：FAIL 用实心警示色，一眼能扫出来 */
+  .times .suspect.fail{color:#fff;background:#d33;border-color:#d33;font-weight:600}
   /* 【新增 v2.13】存疑句：只加提示徽标，不改一个字、不影响时间轴 */
   .cue.dirty .times::after{content:"●";color:var(--primary);margin-left:2px;font-size:var(--fs-11)}
   .cue.low{box-shadow:inset 2px 0 0 var(--warn)}
@@ -3735,15 +3737,31 @@ const SUSPECT_PHRASES = /(谢谢观看|请不吝点赞|字幕由|字幕组|本�
    简繁同形的字刻意不放，否则正常句子会被大面积误报。 */
 const SUSPECT_TRAD = /[體國藥監條檢驗規範設備註冊許證數據標質風險準線產業審評價]/;
 const SUSPECT_REPEAT = /(.)\1{3,}/;
-function suspectReason(text){
+
+/* 【新增 v2.15】存疑句分三档（借鉴 bombista 的 HIGH / REVIEW / FAIL +
+   命名原因）。以前只有一个 ⚠，用户不知道「这条到底要不要停下来看」。
+   现在：
+     FAIL  几乎可以肯定不是课件内容（片尾尖叫、静音幻觉）
+     REVIEW 需要看一眼，但可能只是识别瑕疵
+     HIGH  没有命中任何规则
+   仍然只提示、不改字：字幕轨是识别原文，红线不变。 */
+function suspectInfo(text){
   const t = String(text || '');
-  const why = [];
-  if(SUSPECT_PHRASES.test(t)) why.push('疑似静音/片尾幻觉');
-  if(SUSPECT_TRAD.test(t)) why.push('疑似繁体字混入');
-  if(SUSPECT_REPEAT.test(t)) why.push('疑似重复字');
-  if(t.length > 120 && !/[。！？；，,.!?;]/.test(t)) why.push('疑似分句失败');
-  return why;
+  const reasons = [];
+  let band = 'HIGH';
+  const add = (level, why)=>{
+    reasons.push(why);
+    if(level === 'FAIL') band = 'FAIL';
+    else if(band === 'HIGH') band = 'REVIEW';
+  };
+  if(SUSPECT_PHRASES.test(t)) add('FAIL', '疑似静音/片尾幻觉');
+  if(SUSPECT_TRAD.test(t)) add('REVIEW', '疑似繁体字混入');
+  if(SUSPECT_REPEAT.test(t)) add('REVIEW', '疑似重复字');
+  if(t.length > 120 && !/[。！？；，,.!?;]/.test(t)) add('REVIEW', '疑似分句失败');
+  return {band, reasons};
 }
+/* 兼容旧调用方与旧测试：返回原因数组 */
+function suspectReason(text){ return suspectInfo(text).reasons; }
 
 function drawCues(){
   const box = $('#cueList');
@@ -3798,14 +3816,15 @@ function drawCues(){
       times.appendChild(b);
       row.classList.add('low');
     }
-    // 【新增 v2.13】存疑句徽标：title 里写清原因，hover 即可看，纯提示
+    // 【新增 v2.13】存疑句徽标；【修改 v2.15】按三档显示强弱
     if(!state.liveMode){
-      const why = suspectReason(c.text);
-      if(why.length){
+      const si = suspectInfo(c.text);
+      if(si.reasons.length){
         const s = document.createElement('span');
-        s.className = 'suspect';
-        s.textContent = '⚠';
-        s.title = '存疑：' + why.join('、') + '（仅提示，未改动文字）';
+        s.className = 'suspect' + (si.band === 'FAIL' ? ' fail' : '');
+        s.textContent = si.band === 'FAIL' ? '⚠⚠' : '⚠';
+        s.title = (si.band === 'FAIL' ? '对不上：' : '存疑：')
+          + si.reasons.join('、') + '（仅提示，未改动文字）';
         times.appendChild(s);
       }
     }
@@ -4258,15 +4277,32 @@ function renderTips(list){
      重跑，手工修改保留。后端 /api/reclean 只处理传进去的 cues，零改动。
    参考 sublocal 的「词表改动后对已有稿重新应用」，但这里仍跑完整清理规则，
    不绕开 rules/filler_words.json 里「我们 / 咱们」无条件删除的硬命令。 */
+/* 【新增 v2.15】句级锁：把「原始识别文本 → 人工修改后的文本」收集出来。
+   重跑清理时后端按整句精确匹配，命中就用人工版本，跳过清理规则。
+   结构变了（合并/拆分导致条数不一致）就不锁——宁可不锁，也不敢错位套用。 */
+function collectLocks(){
+  const locks = [];
+  if(!Array.isArray(state.raw) || !state.raw.length) return locks;
+  if(state.raw.length !== state.cues.length) return locks;
+  state.cues.forEach((c, i)=>{
+    const r = state.raw[i];
+    if(!r || typeof r.text !== 'string' || typeof c.text !== 'string') return;
+    if(c.text && c.text !== r.text) locks.push({orig: r.text, fixed: c.text});
+  });
+  return locks;
+}
+
 async function runReclean(fromCurrent){
   const source = fromCurrent ? state.cues : state.raw;
   if(!Array.isArray(source) || !source.length){
     toast(fromCurrent ? '没有可重跑的字幕' : '没有原始字幕'); return;
   }
-  if(!fromCurrent){
-    // 重新清理是从原始字幕重跑，会覆盖手工修改 —— 先明确告知
-    const edited = state.cues.some((c, i)=> !state.raw[i] || c.text !== state.raw[i].text);
-    if(edited && !confirm('校对区已有手工修改。\n重新清理会用原始字幕重跑，这些修改会被覆盖（之后可按 Ctrl+Z 撤销）。\n\n若只想让新词表生效、保留手工修改，请改用「按新词表重跑当前稿」。')) return;
+  const locks = fromCurrent ? [] : collectLocks();
+  if(!fromCurrent && locks.length){
+    /* 【修改 v2.15】以前这里是「手工修改会被覆盖」的警告。
+       现在有了句级锁，人工改过的句子会原样保留，只需要告知条数。 */
+    if(!confirm(`校对区有 ${locks.length} 句手工修改。\n重新清理会用原始字幕重跑，`
+      + `这 ${locks.length} 句会按原文精确匹配原样保留；其余行按当前词表重跑。\n\n继续吗？`)) return;
   }
   const label = fromCurrent ? '按新词表重跑当前稿' : '重新清理';
   setStatus(label + '中…','run');
@@ -4282,6 +4318,8 @@ async function runReclean(fromCurrent){
   // 【新增 v1.5】同样遵守术语修复开关
   fd.append('termfix', $('#termfix').checked ? 'true' : 'false');
   fd.append('termfix_auto', 'true');
+  // 【新增 v2.15】句级锁：人工改过的句子由后端原样写回
+  if(locks.length) fd.append('locks_json', JSON.stringify(locks));
   try{
     const r = await fetch('/api/reclean', {method:'POST', body:fd});
     const d = await r.json().catch(()=>({}));
@@ -4298,16 +4336,43 @@ async function runReclean(fromCurrent){
       console.warn('重新清理被拒绝：', r.status, d);
       return;
     }
+    /* 【新增 v2.15】空字幕门禁。broken = 清理后大片为空，说明词表/开关出了
+       问题，此时**不采用**结果，保留现有字幕，避免整篇变空白。 */
+    const g = d.gate || {};
+    state.gate = g;
+    if(g.verdict === 'broken'){
+      setStatus(label + '未采用：清理后大片为空', 'err');
+      toast(`清理后 ${(g.dropped || []).length} 行原文有内容却被删空，已保留原字幕；请先检查词表与清理开关`);
+      console.warn('空字幕对账：', g);
+      return;
+    }
     state.cues = d.cues; drawCues(); state.dirty = true;
     // 【新增 v1.6】重新清理会重算逐条变更，直接刷新明细
     state.cueChanges = Array.isArray(d.diffs) ? d.diffs : [];
+    /* 把「原文有内容却被删空」的行标到 cues 上，体检面板就能区分
+       「本来就是语气词」和「被规则误删」。 */
+    if(Array.isArray(g.dropped) && g.dropped.length){
+      const bad = new Set(g.dropped.map(x=>String(x.idx)));
+      state.cues.forEach((c, i)=>{
+        if(bad.has(String(c.idx)) || bad.has(String(i))) c.gateDropped = true;
+      });
+      drawCues();
+    }
     snapshot(label);
     renderTips(d.suggestions || []);
     setStatus(label + '完成','done');
+    /* 【新增 v2.15】把门禁结论与句级锁一起报出来：
+       - locked：人工改过、原样保留的句数
+       - gate.dropped：原文有内容、清理后却空了的行（以前是静默消失） */
     const tip = (d.suggestions && d.suggestions.length) ? `，另有 ${d.suggestions.length} 条待你判断` : '';
-    toast(fromCurrent
-      ? `已按新词表重跑当前稿，${d.changed || 0} 句有变化（手工修改保留）${tip}`
-      : `已按新词表清理，${d.changed || 0} 句有变化${tip}`);
+    const lockTip = (d.locked ? `，保留 ${d.locked} 句手工修改` : '');
+    let gateTip = '';
+    if(g.verdict === 'loss' || g.verdict === 'drift'){
+      gateTip = `；⚠ ${(g.dropped || []).length} 行原文有内容却被删空，点「体检」核对`;
+      console.warn('空字幕对账：', g);
+    }
+    toast(`已按新词表${fromCurrent ? '重跑当前稿' : '清理'}，${d.changed || 0} 句有变化`
+      + lockTip + tip + gateTip);
   }catch(e){
     const why = (e && e.message) ? e.message : String(e);
     setStatus(label + '失败：' + why, 'err');
@@ -4819,6 +4884,17 @@ function charCount(t){
   return (String(t || '').match(/[\u4e00-\u9fff\u3400-\u4dbf0-9A-Za-z]/g) || []).length;
 }
 
+/* 【新增 v2.15】碎段外语：整行没有中文、又有几个拉丁/假名字母，且很短。
+   多半是 ASR 在静音段或片尾吐出的碎片。只提示，不自动删——删了会丢时间轴，
+   真要处理时「并入上一条」即可。 */
+function isForeignFragment(t){
+  const s = String(t || '').trim();
+  if(!s || s.length > 20) return false;
+  const cjk = (s.match(/[\u4e00-\u9fff]/g) || []).length;
+  const letters = (s.match(/[A-Za-z\u0400-\u04ff\u3040-\u30ff]/g) || []).length;
+  return cjk === 0 && letters >= 4;
+}
+
 function qcScan(cues){
   const out = [];
   cues.forEach((c, i)=>{
@@ -4826,7 +4902,11 @@ function qcScan(cues){
     const n = charCount(c.text);
     const cps = n / dur;
     const push = (kind, sev, title, detail)=>out.push({i, kind, sev, title, detail, t:c.start});
-    if(n === 0) push('empty', 'high', '空字幕', '这条只有标点或空白，建议删掉。');
+    if(n === 0) push('empty', 'high',
+      c.gateDropped ? '清理删空（原文有内容）' : '空字幕',
+      c.gateDropped
+        ? '清理前这一行有实质内容，清理后却空了——多半是词表或规则误伤，建议核对后从 Ctrl+Z 找回。'
+        : '这条只有标点或空白，建议删掉。');
     if(dur < QC.minDur) push('short', 'mid', '停留太短',
       `${dur.toFixed(2)} 秒，低于 ${QC.minDur} 秒下限，来不及看清。`);
     if(dur > QC.maxDur) push('long', 'mid', '停留太长',
@@ -4843,6 +4923,32 @@ function qcScan(cues){
       if(gap < -0.01) push('overlap', 'high', '时间重叠', `与下一条重叠 ${Math.abs(gap).toFixed(2)} 秒。`);
       else if(gap < QC.minGap) push('flash', 'low', '间隔太窄', `只隔 ${gap.toFixed(2)} 秒，切换时会闪。`);
     }
+
+    /* 【新增 v2.15】对齐可信度（借鉴 cuealign 的逐行匹配率 + bombista 的分档）。
+       只有做过「文稿对齐」的行才带 band，普通识别任务不受影响。 */
+    if(c.band === 'FAIL'){
+      push('align', 'high', '对齐对不上',
+        (c.signals || []).join('；') || '这一行没有在识别稿里找到对应内容，时间是插值。');
+    }else if(c.band === 'REVIEW'){
+      push('align', 'mid', '对齐待复核',
+        (c.signals || []).join('；')
+        || `匹配率 ${Math.round((c.match || 0) * 100)}%，建议听一遍再定。`);
+    }
+    /* 【新增 v2.15】存疑句分档，集中列进体检面板 */
+    const si = suspectInfo(c.text);
+    if(si.band === 'FAIL') push('suspect', 'high', '存疑（对不上）', si.reasons.join('、'));
+    else if(si.band === 'REVIEW') push('suspect', 'mid', '存疑（待复核）', si.reasons.join('、'));
+    /* 【新增 v2.15】碎段外语 */
+    if(isForeignFragment(c.text)) push('fragment', 'mid', '疑似外语碎片',
+      '整行没有中文、又只有几个字母，可能是静音段或片尾的识别碎片；可「并入上一条」保留时间轴。');
+    /* 【新增 v2.15】流畅度：只报机械可判的两种，不猜语义
+       （借鉴 Transub 的 QC 思路；OnseiCraft 也提醒过「看起来聪明的判据」大多不可靠） */
+    const tx = String(c.text || '').trim();
+    if(tx.length >= 6 && /[的了吗呢和与及但而或、]$/.test(tx))
+      push('flow', 'low', '句尾悬空',
+        `以「${tx.slice(-1)}」结尾，像是被切断或少了后半句。`);
+    if(nx && tx && String(nx.text || '').trim() === tx)
+      push('flow', 'mid', '与下一条重复', '相邻两条文字完全相同，可能是识别重复。');
   });
   return out;
 }
@@ -4853,8 +4959,16 @@ function qcOpen(){
   const body = $('#qcBody'); body.innerHTML = '';
   const dur = state.cues.reduce((a, c)=>a + Math.max(0, c.end - c.start), 0);
   const chars = state.cues.reduce((a, c)=>a + charCount(c.text), 0);
+  /* 【新增 v2.15】分类计数：让「可疑」不再是一个笼统的数字 */
+  const by = {};
+  issues.forEach(it=>{ by[it.kind] = (by[it.kind] || 0) + 1; });
+  const parts = [];
+  if(by.align) parts.push(`对齐待查 ${by.align}`);
+  if(by.suspect) parts.push(`存疑 ${by.suspect}`);
+  if(by.fragment) parts.push(`外语碎片 ${by.fragment}`);
   $('#qcSummary').textContent =
-    `${state.cues.length} 条 · 平均 ${(chars / Math.max(0.1, dur)).toFixed(1)} 字/秒 · ${issues.length} 处待处理`;
+    `${state.cues.length} 条 · 平均 ${(chars / Math.max(0.1, dur)).toFixed(1)} 字/秒 · ${issues.length} 处待处理`
+    + (parts.length ? `（${parts.join(' · ')}）` : '');
 
   if(!issues.length){
     body.innerHTML = '<p style="color:var(--ok)">按 Netflix / EBU 标准检查，没有发现问题。</p>';
@@ -4886,7 +5000,7 @@ function qcOpen(){
         b.onclick = ()=>{ splitCue(it.i); qcOpen(); };
         ops.appendChild(b);
       }
-      if(it.i > 0 && ['short', 'empty', 'fast', 'wide'].includes(it.kind)){
+      if(it.i > 0 && ['short', 'empty', 'fast', 'wide', 'fragment'].includes(it.kind)){
         const b = document.createElement('button');
         b.textContent = '并入上一条';
         b.onclick = ()=>{ mergeCue(it.i); qcOpen(); };
@@ -4919,6 +5033,28 @@ function qcFixAll(){
   const c = state.cues;
   c.forEach(x=>{ if(x.end <= x.start) x.end = x.start + 0.5; });
 
+  /* 【新增 v2.15】超长条目自动硬切（借鉴 ADC1920 / Transub 的「超长硬切兜底」）。
+     只按**字数**触发，不按 CPS：切分只是把同样的字数分到更短的时间段里，
+     每秒字数一点没降，按 CPS 切会越切越碎。读太快只能改文案或延长停留。
+     从后往前扫，切出来的后半段下一轮继续检查，最多 4 轮，避免极端文本拖死。 */
+  let autoSplit = 0;
+  for(let pass = 0; pass < 4; pass++){
+    let cutAny = false;
+    for(let i = c.length - 1; i >= 0; i--){
+      const x = c[i];
+      if(!x || charCount(x.text) <= QC.maxChars) continue;
+      const pieces = cutText(x.text);
+      if(!pieces) continue;
+      const ratio = pieces[0].length / (pieces[0].length + pieces[1].length);
+      const t = x.start + (x.end - x.start) * ratio;
+      c.splice(i, 1,
+        {start:x.start, end:+t.toFixed(3), text:pieces[0]},
+        {start:+t.toFixed(3), end:x.end, text:pieces[1]});
+      autoSplit++; cutAny = true;
+    }
+    if(!cutAny) break;
+  }
+
   // 逐条保证最小间隔：前一条压不下去，就把后一条往后挪一点点
   for(let i = 1; i < c.length; i++){
     if(c[i].start < c[i - 1].end + QC.minGap - 0.001){
@@ -4941,7 +5077,7 @@ function qcFixAll(){
   }
   drawCues(); state.dirty = true;
   snapshot('修复时间轴');
-  toast('时间轴已修复');
+  toast(autoSplit ? `时间轴已修复，自动拆分 ${autoSplit} 条过长字幕` : '时间轴已修复');
   qcOpen();
 }
 
@@ -4957,24 +5093,32 @@ function mergeCue(i){
   return true;
 }
 
-function splitCue(i){
-  const c = state.cues[i];
-  if(!c) return false;
-  const text = c.text.trim();
-  if(charCount(text) < 4){ toast('太短，拆不开'); return false; }
+/* 【新增 v2.15】把一条字幕按标点/字数一分为二（纯函数，不碰 state）。
+   抽出来是为了让「一键修复」能批量硬切，而不必每切一条就 drawCues + 快照。 */
+function cutText(text){
+  const t = String(text || '').trim();
+  if(charCount(t) < 4) return null;
   const PUNC = '，。、；：！？,.;:!? ';
-  const mid = Math.floor(text.length / 2);
+  const mid = Math.floor(t.length / 2);
   let cut = -1;
   for(let d = 0; d < 8 && cut < 0; d++){
     for(const p of [mid - d, mid + d]){
-      if(p > 1 && p < text.length - 1 && PUNC.includes(text[p])){ cut = p; break; }
+      if(p > 1 && p < t.length - 1 && PUNC.includes(t[p])){ cut = p; break; }
     }
   }
   if(cut < 0) cut = mid;
-  const skip = PUNC.includes(text[cut]) ? 1 : 0;
-  const a = text.slice(0, cut + skip).trim();
-  const b = text.slice(cut + skip).trim();
-  if(!a || !b){ toast('拆分失败，请手动改'); return false; }
+  const skip = PUNC.includes(t[cut]) ? 1 : 0;
+  const a = t.slice(0, cut + skip).trim();
+  const b = t.slice(cut + skip).trim();
+  return (a && b) ? [a, b] : null;
+}
+
+function splitCue(i){
+  const c = state.cues[i];
+  if(!c) return false;
+  const pieces = cutText(c.text);
+  if(!pieces){ toast('太短，拆不开'); return false; }
+  const a = pieces[0], b = pieces[1];
   const ratio = a.length / (a.length + b.length);
   const t = c.start + (c.end - c.start) * ratio;
   state.cues.splice(i, 1,
@@ -5105,7 +5249,14 @@ $('#alignRun').onclick = async ()=>{
     $('#alignMask').classList.remove('show');
     $('#alignToggle').hidden = false;
     syncAlignToggle();
-    toast(`对齐完成：${d.total} 句，平均相似度 ${(d.similarity*100).toFixed(0)}%`);
+    /* 【新增 v2.15】按三档报结果：不再只给一个平均相似度，
+       直接告诉用户「有多少行需要停下来听」。 */
+    const bd = d.bands || {};
+    const tail = (bd.REVIEW || bd.FAIL)
+      ? `，${bd.REVIEW || 0} 行待复核、${bd.FAIL || 0} 行对不上（点「体检」逐行定位）`
+      : '，全部 HIGH';
+    toast(`对齐完成：${d.total} 句，HIGH ${bd.HIGH || 0}${tail}`);
+    console.log('对齐整体相似度', d.similarity, '三档', d.bands);
   }catch(e){ toast('对齐失败：'+e.message); }
   finally{ btn.disabled = false; btn.textContent = '开始对齐'; }
 };

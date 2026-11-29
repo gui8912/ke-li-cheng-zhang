@@ -10,6 +10,19 @@
 4. 长句复用 transcribe.split_cue 按词边界切成字幕行。
 
 不改音频、不调模型，纯文本对齐，通常一两秒完成。
+
+【新增 v2.15】逐行匹配率与三档可信度（借鉴 cuealign 的逐行 match 与
+bombista 的 HIGH / REVIEW / FAIL + 命名信号）
+────────────────────────────────────────────────────────
+以前只有整篇 similarity 与一个「差异」徽标，用户不知道该查哪几行。
+现在每行给出：
+- match     本行有效字有多少真的对上了（长度覆盖 × 片段相似度，0~1）
+- band      HIGH（可直接用）/ REVIEW（建议看一眼）/ FAIL（要人工定起点）
+- signals   命名原因，说明「为什么可疑、该听哪里」，不是代码日志
+- interpolated  时间是否由前后行插值而来
+
+红线：这一层只评估「文稿句 ↔ 识别文本」的对应质量，**不改识别原文、
+不改时间戳来源**；字幕轨仍以字级对齐为准。
 """
 
 import math                  # modified(v1.2): 时间戳合法性校验
@@ -22,6 +35,87 @@ import transcribe as T
 # modified(v1.2): 原来在这里又硬编码了一份标点集合，且与识别模块的
 # count_effective 口径略有差异（换行/制表符）。统一引用，避免字级时间戳错位。
 PUNCT = T.PUNCT
+
+# ---------------------------------------------------------------- 【新增 v2.15】
+# 三档阈值与信号。阈值刻意写成命名常量：bombista 的做法是「每个阈值都有名字、
+# 都能单独测」，改一个数不至于牵动其它规则。
+BAND_HIGH = 0.80        # >= 此值且无信号 → 可直接用
+BAND_REVIEW = 0.60      # >= 此值但 < HIGH，或有信号 → 建议复核
+GAP_OUTLIER_RATIO = 3.0     # 与相邻行间隔超过中位数的 3 倍（或低于 1/3）
+GAP_OUTLIER_MIN_SAMPLES = 2  # 至少两个历史间隔才判异常
+SHORT_LINE_CHARS = 6        # 有效字 <= 此值算短句，只在近处找匹配
+SHORT_LINE_WINDOW = 80      # 短句的搜索窗口（字）
+
+SIGNAL_TEXT = {
+    "no-anchor": "整句没在识别稿里找到，时间由前后行插值",
+    "no-timestamp": "这句落在识别稿末尾没有时间戳的区间，无法定位",
+    "weak-match": "只有部分字对得上，可能是串行或识别漏句",
+    "lead-skip": "句首没对上，起点可能偏晚一个词",
+    "short-line": "句子过短，匹配依据不足",
+    "gap-outlier": "与相邻行的间隔明显偏离本课节奏",
+    "interpolated": "时间由前后行插值而来，不是直接对齐",
+}
+
+
+def _match_ratio(se: str, span_chars: int, sim: float) -> float:
+    """本行的「匹配率」：既要片段像，也要覆盖得住整句。
+
+    partial_ratio 只看窗口里最像的那一段：文稿半句被完整识别、另半句
+    完全没出现时，它仍能给 100 分。所以再乘一个长度覆盖率
+    min(本句字数, 对齐片段字数) / max(...)，把「只对上一半」压下来。
+
+    覆盖率做 60% 的宽容折算：讲义是书面语，老师讲课时会展开、加口头语，
+    对齐片段比文稿长是常态；只有覆盖不到六成才开始扣分，避免把正常
+    展开误判成「对不上」。
+    """
+    if not se:
+        return 0.0
+    cover = min(len(se), max(1, int(span_chars))) / max(len(se), max(1, int(span_chars)))
+    cover_pen = min(1.0, cover / 0.6)
+    return round(max(0.0, min(float(sim), cover_pen)), 3)
+
+
+def _band_of(match: float, signals: list) -> str:
+    """三档：FAIL 不可用 / REVIEW 看一眼 / HIGH 直接用。
+
+    「有信号就至少 REVIEW」是有意的：像 lead-skip 这种情况匹配率可能
+    很高（后半句完全对得上），但起点偏晚一个词，直接采用会把字幕提前。
+    """
+    if "no-anchor" in signals or "no-timestamp" in signals or match < BAND_REVIEW:
+        return "FAIL"
+    if match < BAND_HIGH or signals:
+        return "REVIEW"
+    return "HIGH"
+
+
+def _mark_gap_outliers(rows: list):
+    """给间隔异常的行加 gap-outlier 信号。
+
+    只对已经不够干净的行（match < 0.95 或已有信号）附加，避免把讲课时
+    正常的停顿、翻页、提问一律标成异常——这是 bombista 的
+    GAP_OUTLIER_MIN_SAMPLES 思路，样本不足时不判。
+    """
+    starts = [float(r["start"]) for r in rows]
+    gaps = [b - a for a, b in zip(starts, starts[1:]) if b > a]
+    if len(gaps) < GAP_OUTLIER_MIN_SAMPLES:
+        return
+    ordered = sorted(gaps)
+    mid = ordered[len(ordered) // 2]
+    if mid <= 0:
+        return
+    for i in range(1, len(rows)):
+        gap = starts[i] - starts[i - 1]
+        if gap <= 0:
+            continue
+        if mid / GAP_OUTLIER_RATIO <= gap <= mid * GAP_OUTLIER_RATIO:
+            continue
+        r = rows[i]
+        # 匹配本身够干净，间隔长只是停顿 / 翻页，不打扰；
+        # 只有「匹配不强 + 间隔异常」同时出现才值得看一眼。
+        if r.get("band") == "HIGH" or r.get("match", 0) >= 0.8:
+            continue
+        if "gap-outlier" not in r["signals"]:
+            r["signals"].append("gap-outlier")
 
 
 def _clean_ts(rows) -> list:
@@ -127,6 +221,9 @@ def align(script: str, asr_text: str, timestamps: list) -> dict:
     前端可以切换「按文稿 / 按识别」而不用重跑。
     """
     asr_eff = _eff(asr_text or "")
+    # 【新增 v2.15】保留未截断的全文，用来区分「文稿里多出来的句子」与
+    # 「识别稿末尾没有时间戳」——后者不是文稿的问题，报错要说得准。
+    asr_full = asr_eff
     ts_all = _clean_ts(timestamps)        # modified(v1.2): 先净化外部时间戳
     n = min(len(asr_eff), len(ts_all))
     if n <= 0:
@@ -152,19 +249,55 @@ def align(script: str, asr_text: str, timestamps: list) -> dict:
         # 窗口取本句长度的 3 倍 + 240 字，至少 480 字。
         # 太小容易错过插入语，太大容易被重复短语带偏。
         win_len = min(len(asr_eff) - cursor, max(len(se) * 3 + 240, 480))
+        # 【新增 v2.15】短句只在近处找：像「怎么查？」「对吧」这类 3~6 字
+        # 的短语，全课会出现几十次。480 字的窗口会把它匹配到远处的同形句，
+        # cursor 一错，后面整段连续串位（真实 4 万字课实测第 28~32 行全 FAIL）。
+        # 紧邻的下一句不会离上一句超过几十字，收窄到 80 字既够用又不会跳远。
+        if len(se) <= SHORT_LINE_CHARS:
+            win_len = min(win_len, SHORT_LINE_WINDOW)
+        # 【新增 v2.15】收尾保护：cursor 因「回退两个字」贴到文本末尾时，
+        # 最后一句会只剩一两个字的窗口，原样重述也会被判 FAIL（真实课实测）。
+        # 只在这种情况下向前多看一点，不影响正常顺序推进。
+        if win_len < len(se) and cursor > 0:
+            cursor = max(0, min(cursor, n - len(se) * 2 - 60))
+            win_len = min(n - cursor, max(len(se) * 3 + 240, 480))
         if win_len <= 0:
-            rows.append({"text": s, "a": None, "b": None, "score": 0.0})
+            head = se[:min(8, len(se))]
+            tail_only = bool(head) and asr_full.find(head, n) >= 0
+            rows.append({"text": s, "a": None, "b": None, "score": 0.0,
+                         "match": 0.0,
+                         "signals": ["no-timestamp" if tail_only else "no-anchor"],
+                         "band": "FAIL", "interpolated": True})
             continue
         window = asr_eff[cursor:cursor + win_len]
         al = fuzz.partial_ratio_alignment(se, window)
         if al and al.score >= 55 and al.dest_end > al.dest_start:
             a = cursor + al.dest_start
             b = cursor + al.dest_end
-            rows.append({"text": s, "a": a, "b": b, "score": al.score / 100.0})
+            # 【新增 v2.15】匹配率与命名信号：让「该查哪一行」有依据
+            match = _match_ratio(se, b - a, al.score / 100.0)
+            signals = []
+            if match < BAND_HIGH:
+                signals.append("weak-match")
+            # 本句开头若干字没有参与匹配：起点可能晚一个词（bombista 的 lead-fallback）
+            if al.src_start >= max(2, len(se) // 4):
+                signals.append("lead-skip")
+            if len(se) <= 3 and match < 0.95:
+                signals.append("short-line")
+            rows.append({"text": s, "a": a, "b": b, "score": al.score / 100.0,
+                         "match": match, "signals": signals,
+                         "band": _band_of(match, signals), "interpolated": False})
             # 允许回退两个字：讲课时常有「这个 / 那么」被 ASR 吞掉
             cursor = max(cursor, b - 2)
         else:
-            rows.append({"text": s, "a": None, "b": None, "score": 0.0})
+            # 【新增 v2.15】如果这句话只出现在「有文字、没时间戳」的尾部区间，
+            # 报「时间戳缺失」而不是「文稿对不上」——两者处理方式完全不同。
+            head = se[:min(8, len(se))]
+            tail_only = bool(head) and asr_full.find(head, n) >= 0
+            rows.append({"text": s, "a": None, "b": None, "score": 0.0,
+                         "match": 0.0,
+                         "signals": ["no-timestamp" if tail_only else "no-anchor"],
+                         "band": "FAIL", "interpolated": True})
 
     matched = sum(1 for r in rows if r.get("a") is not None)
     if matched == 0:
@@ -186,6 +319,11 @@ def align(script: str, asr_text: str, timestamps: list) -> dict:
 
     rows = _fill_missing(rows, total_dur)
 
+    # 【新增 v2.15】插值补齐后才有完整时间轴，此时判「间隔异常」并重算三档。
+    _mark_gap_outliers(rows)
+    for r in rows:
+        r["band"] = _band_of(float(r.get("match") or 0.0), r.get("signals") or [])
+
     cues, prev_end = [], 0.0
     for r in rows:
         st = max(prev_end, float(r.get("start") or 0.0))
@@ -203,23 +341,60 @@ def align(script: str, asr_text: str, timestamps: list) -> dict:
                 "end": round(cur + span, 3),
                 "text": p,
                 "asr_text": r.get("asr_text") or "",
+                # 【新增 v2.15】逐行匹配率 / 三档 / 命名原因 / 是否插值
+                "match": round(float(r.get("match") or 0.0), 3),
+                "band": r.get("band") or "FAIL",
+                "signals": list(r.get("signals") or []),
+                "interpolated": bool(r.get("interpolated")),
+                # 保留旧字段：前端「差异」徽标与旧调用方继续可用
                 "similarity": round(float(r.get("score") or 0.0), 3),
-                "warn": bool(r.get("a") is None or (r.get("score") or 0) < 0.75),
+                "warn": (r.get("band") or "FAIL") != "HIGH",
             })
             cur += span
         prev_end = et
 
     overall = sum(float(r.get("score") or 0.0)
                   for r in rows if r.get("a") is not None) / max(1, len(rows))
+    bands = {"HIGH": 0, "REVIEW": 0, "FAIL": 0}
+    for r in rows:
+        bands[r["band"]] = bands.get(r["band"], 0) + 1
+    flagged = [{
+        "i": i + 1, "text": r["text"], "band": r["band"],
+        "match": round(float(r.get("match") or 0.0), 3),
+        "signals": [SIGNAL_TEXT.get(x, x) for x in (r.get("signals") or [])],
+        "start": round(float(r["start"]), 2), "end": round(float(r["end"]), 2),
+    } for i, r in enumerate(rows) if r["band"] != "HIGH"]
+
+    rep = [f"# 对齐报告", "",
+           f"- 文稿 {len(rows)} 句：HIGH {bands['HIGH']} / "
+           f"REVIEW {bands['REVIEW']} / FAIL {bands['FAIL']}",
+           f"- 整体相似度 {round(overall, 3)}，直接对上 {matched} 句", ""]
+    if flagged:
+        rep += ["## 建议先查这几行", "",
+                "| 行 | 档位 | 匹配率 | 时间 | 原因 | 文稿 |", "|---|---|---|---|---|---|"]
+        for f in flagged:
+            rep.append(
+                f"| {f['i']} | {f['band']} | {f['match']:.0%} | "
+                f"{f['start']:.1f}s | {'；'.join(f['signals']) or '—'} | "
+                f"{str(f['text']).replace('|', chr(92) + '|')[:40]} |")
+    else:
+        rep.append("全部 HIGH，没有需要人工确认的行。")
     return {
         "cues": cues,
         "sentences": [
             {"text": r["text"], "start": round(r["start"], 3), "end": round(r["end"], 3),
              "score": round(float(r.get("score") or 0.0), 3),
+             "match": round(float(r.get("match") or 0.0), 3),
+             "band": r["band"], "signals": list(r.get("signals") or []),
+             "interpolated": bool(r.get("interpolated")),
              "asr_text": r.get("asr_text") or ""}
             for r in rows
         ],
         "similarity": round(overall, 3),
         "matched": matched,
         "total": len(rows),
+        # 【新增 v2.15】三档统计、非 HIGH 行清单与可落盘的 Markdown 报告
+        "bands": bands,
+        "flagged": flagged,
+        "report": "\n".join(rep),
     }
