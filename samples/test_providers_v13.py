@@ -129,8 +129,11 @@ def unit():
     # 【修改 v2.4】run_pipeline 自 v2.0 起多传一个 progress 回调，
     # 假函数签名必须跟上，否则整条本地识别链路的用例会 TypeError。
     # 【修改 v2.12-p10】又多了 on_slice（逐片实时预览），同样补上默认值。
+    # 【修改 v2.14】又多了 cache（分片缓存 / 断点续传），同样补上默认值。
+    # 假函数只验证「本地识别链路怎么走」，不关心缓存内容；不接这个参数会
+    # 在 run_pipeline 调用处 TypeError，把整组用例带崩。
     def fake(wav, cfg, hotword, device, language, log, progress=None,
-             on_slice=None):
+             on_slice=None, cache=None):
         return {"text": "嗯，今天我们讲飞行检查。",
                 "timestamp": [[i * 300, i * 300 + 300] for i in range(12)]}
 

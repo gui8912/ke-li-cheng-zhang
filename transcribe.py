@@ -323,6 +323,34 @@ def _live_cues(sentences: list) -> list:
     return out
 
 
+def _cache_payload(text: str, ts: list, sentences: list) -> dict:
+    """【新增 v2.14】把一片结果规整成可 JSON 落盘的纯 Python 结构。
+
+    FunASR / Qwen3 偶尔会带 numpy 标量（int64/float32），json.dumps 会直接
+    抛 TypeError；缓存写失败不该让识别白跑，所以这里统一转成 int / str。
+    只搬「识别原文 + 字级时间戳 + 分句」，不碰任何清理后的文字。
+    """
+    def pair(x):
+        try:
+            return [int(x[0]), int(x[1])]
+        except (TypeError, ValueError, IndexError):
+            return [0, 0]
+
+    out_ts = [pair(x) for x in (ts or [])]
+    out_sents = []
+    for s in (sentences or []):
+        if not isinstance(s, dict):
+            continue
+        try:
+            out_sents.append({"text": str(s.get("text") or ""),
+                              "start": int(s.get("start") or 0),
+                              "end": int(s.get("end") or 0)})
+        except (TypeError, ValueError):
+            continue
+    return {"text": str(text or ""), "timestamp": out_ts,
+            "sentence_info": out_sents, "sents": out_sents}
+
+
 def _publish_slice(on_slice, i: int, total: int, sentences: list):
     """识别线程里上报一片原始句子；回调出错绝不能影响识别本身。"""
     if on_slice is None or not sentences:
@@ -379,19 +407,39 @@ def _emit(progress, pct: float, stage: str = ""):
 
 def transcribe(wav: Path, cfg: dict, hotword: str, device: str,
                language: str = "Chinese", log=print, progress=None,
-               on_slice=None) -> dict:
+               on_slice=None, cache=None) -> dict:
+    """【修改 v2.14】新增可选 cache（slice_cache.SliceCache）。
+
+    传 None 时行为与 v2.13 **逐字节一致**；传缓存对象时，每一片识别完落盘，
+    重跑命中的片直接复用。命令行 / 老测试不传，零回归。
+    """
     t1 = time.time()
     if cfg.get("backend") == "qwen3":
-        item = _run_qwen3(wav, cfg, device, language, log, progress, on_slice)
+        item = _run_qwen3(wav, cfg, device, language, log, progress, on_slice,
+                          cache=cache)
     else:
         _emit(progress, 12, "识别中")
-        item = _run_funasr(wav, cfg, hotword, device, log, progress, on_slice)
+        item = _run_funasr(wav, cfg, hotword, device, log, progress, on_slice,
+                           cache=cache)
     item["_cost_s"] = round(time.time() - t1, 1)
     return item
 
 
 def _run_funasr(wav: Path, cfg: dict, hotword: str, device: str,
-                log=print, progress=None, on_slice=None) -> dict:
+                log=print, progress=None, on_slice=None, cache=None) -> dict:
+    """【修改 v2.14】整段推理（workers=1）也吃缓存：key 里带 workers，
+    与并行分片缓存分开，不会把「整段一片」误当成并行第 0 片。"""
+    if cache is not None and FUNASR_WORKERS == 1:
+        hit = cache.get(0)
+        if hit is not None:
+            cache.note(True)
+            log("断点续传：整段识别结果命中缓存，跳过模型推理")
+            _publish_slice(on_slice, 0, 1,
+                           hit.get("sents") or hit.get("sentence_info") or [])
+            _emit(progress, 90, "识别完成（续跑）")
+            return {"text": hit["text"], "timestamp": hit["timestamp"],
+                    "sentence_info": hit.get("sentence_info") or None}
+
     _emit(progress, 11, "加载识别模型")
     model = get_model(cfg, device)
     gen = dict(batch_size_s=300, disable_pbar=True)
@@ -399,7 +447,8 @@ def _run_funasr(wav: Path, cfg: dict, hotword: str, device: str,
         gen["hotword"] = hotword
 
     if FUNASR_WORKERS > 1:
-        return _run_funasr_parallel(wav, model, gen, log, progress, on_slice)
+        return _run_funasr_parallel(wav, model, gen, log, progress, on_slice,
+                                    cache=cache)
 
     # ASR_FUNASR_WORKERS=1：整段推理，零回归路径。
     # 【新增 v2.4】generate() 是阻塞调用，长课期间进度条会一直停在 12%，
@@ -435,11 +484,16 @@ def _run_funasr(wav: Path, cfg: dict, hotword: str, device: str,
             sents = align_sentences(str(item.get("text") or ""), item["timestamp"])
         if sents:
             _publish_slice(on_slice, 0, 1, sents)
+        if cache is not None:
+            cache.note(False)
+            cache.put(0, _cache_payload(item.get("text"),
+                                        item.get("timestamp"), sents))
+            cache.mark_complete(1)
     return item
 
 
 def _run_funasr_parallel(wav: Path, model, gen: dict, log, progress,
-                         on_slice=None) -> dict:
+                         on_slice=None, cache=None) -> dict:
     """【新增 v2.4】Paraformer 分片并行：低能量处切片、多线程共用一个模型实例。
 
     为什么不用多实例：实测同一进程创建第 2 个 AutoModel 会原生段错误（exit 139）。
@@ -475,6 +529,20 @@ def _run_funasr_parallel(wav: Path, model, gen: dict, log, progress,
     lock = threading.Lock()
 
     def one(i, chunk, offset):
+        # 【新增 v2.14】断点续传：这一片之前跑完过就直接复用，跳过模型推理。
+        # 命中也照常推一次实时预览，续跑时不用等补跑的片出结果才看得到字幕。
+        if cache is not None:
+            hit = cache.get(i)
+            if hit is not None:
+                cache.note(True)
+                sents = hit.get("sents") or hit.get("sentence_info") or []
+                with lock:
+                    done[0] += 1
+                    _emit(progress, 12 + 78 * done[0] / total,
+                          f"续跑 {done[0]}/{total}（命中缓存 {cache.hits} 片）")
+                _publish_slice(on_slice, i, total, sents)
+                return {"text": hit["text"], "timestamp": hit["timestamp"],
+                        "sentence_info": sents}
         off_ms = int(round(offset * 1000))
         with tempfile.TemporaryDirectory(prefix="fasr_") as td:
             p = Path(td) / f"p{i}.wav"
@@ -499,12 +567,17 @@ def _run_funasr_parallel(wav: Path, model, gen: dict, log, progress,
             _emit(progress, 12 + 78 * done[0] / total, f"识别 {done[0]}/{total}")
         # 【新增 v2.12-p10】这一片识别完就推给实时预览（时间戳已是绝对毫秒）
         _publish_slice(on_slice, i, total, sents)
-        return {
-            "text": str(d.get("text") or ""),
-            "timestamp": [[int(a) + off_ms, int(b) + off_ms]
-                          for a, b in (d.get("timestamp") or [])],
-            "sentence_info": sents,
-        }
+        payload = _cache_payload(
+            d.get("text"),
+            [[int(a) + off_ms, int(b) + off_ms]
+             for a, b in (d.get("timestamp") or [])],
+            sents)
+        # 【新增 v2.14】逐片原子落盘：进程被强杀也只丢「正在跑的那一小片」。
+        if cache is not None:
+            cache.note(False)
+            cache.put(i, payload)
+        return {"text": payload["text"], "timestamp": payload["timestamp"],
+                "sentence_info": sents}
 
     with ThreadPoolExecutor(max_workers=workers,
                             thread_name_prefix="funasr") as ex:
@@ -512,6 +585,9 @@ def _run_funasr_parallel(wav: Path, model, gen: dict, log, progress,
         for f in as_completed(futs):
             results[futs[f]] = f.result()      # 异常在这里抛出，别静默吞掉
 
+    # 【新增 v2.14】全部片齐了才写完成标记；中途中断的缓存即使片数够了也不算完成
+    if cache is not None:
+        cache.mark_complete(total)
     _emit(progress, 90, "识别完成")
     return {
         "text": "".join(r["text"] for r in results),
@@ -662,42 +738,53 @@ def _split_pcm(pcm, sr: int = 16000, max_chunk_sec: float = 170.0,
 
 
 def _run_qwen3(wav: Path, cfg: dict, device: str, language: str, log, progress=None,
-               on_slice=None) -> dict:
-    """Qwen3-ASR：LLM 架构精度高，字级时间戳由强制对齐模型给出"""
+               on_slice=None, cache=None) -> dict:
+    """Qwen3-ASR：LLM 架构精度高，字级时间戳由强制对齐模型给出。
+
+    【修改 v2.14】新增可选 cache：逐片落盘 + 命中复用；未传时行为与 v2.13 一致。
+    """
     import torch
     from qwen_asr import Qwen3ASRModel
 
     _quiet_third_party()
 
-    model = _QWEN3_CACHE.get(cfg["model"])
-    if model is None:
-        log(f"加载 {cfg['model']}（本地缓存优先）")
-        t0 = time.time()
-        asr_dir = _resolve_ms_dir(cfg["model"])
-        aligner_dir = _resolve_ms_dir(cfg["aligner"]) if cfg.get("aligner") else None
-        dtype = getattr(torch, cfg.get("dtype", "float32"))
-        model = Qwen3ASRModel.from_pretrained(
-            asr_dir,
-            dtype=dtype,
-            device_map=device,
-            forced_aligner=aligner_dir,
-            forced_aligner_kwargs=dict(dtype=dtype, device_map=device),
-            # modified(v1.9): 库默认批大小 32，长音频会整批前向吃爆内存；
-            # 同时 max_new_tokens 默认 512，170s 的片段约 700 字会被截断。
-            max_inference_batch_size=1,
-            max_new_tokens=QWEN3_MAX_NEW_TOKENS,
-        )
-        _QWEN3_CACHE[cfg["model"]] = model
-        log(f"模型就绪，耗时 {time.time() - t0:.1f}s")
-
-    lang = None if language in (None, "", "auto") else language
-
     # 【修改 v1.9】原来把整段音频一次性交给库：model.transcribe(audio=str(wav))。
     # 现在按低能量边界切成 QWEN3_WINDOW_SEC 的片，逐片识别后拼回，内存恒定在单片水平。
     # 【修改 v2.7】切片与读盘改用本模块实现，见 _read_pcm16k / _split_pcm。
+    # 【修改 v2.14】切片提前到加载模型之前：全部片命中缓存时连权重都不用读，
+    # 断在「写 SRT」之后重试可以秒级完成，不用再等几十秒加载模型。
     pcm = _read_pcm16k(wav)
     parts = _split_pcm(pcm, 16000, QWEN3_WINDOW_SEC, QWEN3_EXPAND_SEC)
     total = len(parts)
+    cached_all = bool(cache is not None and
+                      all(cache.get(i) is not None for i in range(total)))
+
+    model = None
+    if cached_all:
+        log(f"断点续传：{total} 片全部命中缓存，跳过模型加载")
+    else:
+        model = _QWEN3_CACHE.get(cfg["model"])
+        if model is None:
+            log(f"加载 {cfg['model']}（本地缓存优先）")
+            t0 = time.time()
+            asr_dir = _resolve_ms_dir(cfg["model"])
+            aligner_dir = _resolve_ms_dir(cfg["aligner"]) if cfg.get("aligner") else None
+            dtype = getattr(torch, cfg.get("dtype", "float32"))
+            model = Qwen3ASRModel.from_pretrained(
+                asr_dir,
+                dtype=dtype,
+                device_map=device,
+                forced_aligner=aligner_dir,
+                forced_aligner_kwargs=dict(dtype=dtype, device_map=device),
+                # modified(v1.9): 库默认批大小 32，长音频会整批前向吃爆内存；
+                # 同时 max_new_tokens 默认 512，170s 的片段约 700 字会被截断。
+                max_inference_batch_size=1,
+                max_new_tokens=QWEN3_MAX_NEW_TOKENS,
+            )
+            _QWEN3_CACHE[cfg["model"]] = model
+            log(f"模型就绪，耗时 {time.time() - t0:.1f}s")
+
+    lang = None if language in (None, "", "auto") else language
     workers = QWEN3_WORKERS if total > 1 else 1
     # 【修复 v2.7】单路也要显式设线程：否则会被上一次 Paraformer 并行
     # 压到 4 线程，单路 Qwen3 白白慢一截。
@@ -706,7 +793,20 @@ def _run_qwen3(wav: Path, cfg: dict, device: str, language: str, log, progress=N
         + (f"，{workers} 路并行识别" if workers > 1 else "逐片识别"))
 
     def one(i, chunk, offset):
-        """识别一片，返回（片号、文本、字级时间戳）。失败重试一次。"""
+        """识别一片，返回（片号、片结果）。失败重试一次。
+
+        【修改 v2.14】片结果由 (text, stamps) 改成纯数据 dict，缓存与实时
+        预览共用同一份字级时间戳；未传缓存时拼装结果逐字节不变。
+        """
+        # 断点续传：命中就跳过推理，但仍推一次预览，续跑时字幕立刻接回。
+        if cache is not None:
+            hit = cache.get(i)
+            if hit is not None:
+                cache.note(True)
+                _publish_slice(on_slice, i, total, hit.get("sents") or [])
+                return i, {"text": hit["text"], "timestamp": hit["timestamp"]}
+        if model is None:
+            raise RuntimeError("缓存片在续跑期间失效，请清缓存后重新排队")
         r = None
         for attempt in (1, 2):
             try:
@@ -724,15 +824,22 @@ def _run_qwen3(wav: Path, cfg: dict, device: str, language: str, log, progress=N
                 log(f"第 {i} 片出错，重试一次：{exc}")
         text = ((getattr(r, "text", "") or "") if r else "").strip()
         stamps = (getattr(r, "time_stamps", None) or []) if r else []
+        off_ms = int(round(offset * 1000))
+        ts_ms = [[int(t.start_time * 1000) + off_ms,
+                  int(t.end_time * 1000) + off_ms] for t in stamps]
         # 【新增 v2.12-p10】用本片的字级时间戳就地分句，推给实时预览。
         # 与最终 write_outputs 的唯一差别在切片边界（整段拼接可能跨片合并句子），
         # 预览先给更细的粒度，完成后由成稿统一替换。
-        if text and stamps and on_slice is not None:
-            off_ms = int(round(offset * 1000))
-            ts_ms = [[int(t.start_time * 1000) + off_ms,
-                      int(t.end_time * 1000) + off_ms] for t in stamps]
-            _publish_slice(on_slice, i, total, align_sentences(text, ts_ms))
-        return i, text, stamps
+        sents = (align_sentences(text, ts_ms)
+                 if text and stamps and (on_slice is not None or cache is not None)
+                 else [])
+        if sents and on_slice is not None:
+            _publish_slice(on_slice, i, total, sents)
+        payload = _cache_payload(text, ts_ms, sents)
+        if cache is not None:
+            cache.note(False)
+            cache.put(i, payload)
+        return i, {"text": payload["text"], "timestamp": payload["timestamp"]}
 
     results = [None] * total
     _emit(progress, 12, f"识别 0/{total}")
@@ -744,29 +851,29 @@ def _run_qwen3(wav: Path, cfg: dict, device: str, language: str, log, progress=N
             futs = [ex.submit(one, i, ch, off)
                     for i, (ch, off) in enumerate(parts)]
             for f in as_completed(futs):
-                i, text, stamps = f.result()      # 有异常就在这里抛，带片号
-                results[i] = (text, stamps)
+                i, data = f.result()      # 有异常就在这里抛，带片号
+                results[i] = data
                 with lock:
                     done[0] += 1
                     _emit(progress, 12 + 78 * done[0] / total, f"识别 {done[0]}/{total}")
-                log(f"识别 {i + 1}/{total}：{len(text)} 字")
+                log(f"识别 {i + 1}/{total}：{len(data['text'])} 字")
     else:
         for i, (chunk, offset) in enumerate(parts):
             _emit(progress, 12 + 78 * i / total, f"识别 {i + 1}/{total}")
-            _, text, stamps = one(i, chunk, offset)
-            results[i] = (text, stamps)
-            log(f"识别 {i + 1}/{total}（{offset / 60:.1f} 分钟）：{len(text)} 字")
+            _, data = one(i, chunk, offset)
+            results[i] = data
+            log(f"识别 {i + 1}/{total}（{offset / 60:.1f} 分钟）：{len(data['text'])} 字")
             _emit(progress, 12 + 78 * (i + 1) / total, f"识别 {i + 1}/{total}")
 
     # 按片号顺序拼回，绝不按完成顺序——否则字幕时间轴会整段错乱
     texts, ts, silent = [], [], 0
-    for i, (text, stamps) in enumerate(results):
-        off_ms = int(round(parts[i][1] * 1000))
-        if not text:
+    for i, data in enumerate(results):
+        if not data["text"]:
             silent += 1
-        texts.append(text)
-        ts.extend([int(t.start_time * 1000) + off_ms, int(t.end_time * 1000) + off_ms]
-                  for t in stamps)
+        texts.append(data["text"])
+        ts.extend(data["timestamp"])
+    if cache is not None:
+        cache.mark_complete(total)
     _emit(progress, 90, "识别完成")
 
     full = "".join(texts).strip()
@@ -871,7 +978,7 @@ def run_pipeline(src: Path, model_key: str = "paraformer", do_clean: bool = True
                  provider_key: str = None, use_script_track: bool = False,
                  itn: bool = True, termfix: bool = True,
                  termfix_auto: bool = True, progress=None,
-                 on_slice=None) -> dict:
+                 on_slice=None, resume: bool = True) -> dict:
     """完整流程，命令行与图形界面共用。返回结构化结果。
 
     【修改 v1.3】新增 provider_key / use_script_track 两个可选参数，默认 None/False
@@ -915,6 +1022,31 @@ def run_pipeline(src: Path, model_key: str = "paraformer", do_clean: bool = True
         def live_cb(i, total, sents):
             _emit_live(on_slice, i, total, sents, live_cleaner)
 
+    # 【新增 v2.14】分段断点续传：本地识别才分片，云端源本来就是一次调用。
+    # key 里带源文件身份 / 模型 / 语言 / 切片参数 / 热词 / 并行度，任何一项
+    # 变了就另起一份缓存，不会把两节课或两种参数的片拼在一起。
+    # 命令行不想要缓存时显式传 resume=False，行为回到 v2.13。
+    cache, resume_info = None, None
+    if resume and prov.kind != "cloud":
+        import slice_cache as SC
+        if cfg.get("backend") == "qwen3":
+            chunk_sec, expand_sec = QWEN3_WINDOW_SEC, QWEN3_EXPAND_SEC
+            workers_tag = f"qwen3-w{QWEN3_WORKERS}"
+        else:
+            chunk_sec, expand_sec = FUNASR_CHUNK_SEC, min(30.0, FUNASR_CHUNK_SEC / 6)
+            workers_tag = f"funasr-w{FUNASR_WORKERS}"
+        key = SC.fingerprint(src, model_key, language, chunk_sec, expand_sec,
+                             hotword if cfg.get("hotword") else "", workers_tag)
+        cache = SC.SliceCache(SC.ROOT, key, meta={
+            "source": src.name, "model": model_key, "language": language,
+            "chunk_sec": chunk_sec, "expand_sec": expand_sec,
+            "backend": workers_tag, "itn": itn, "termfix": termfix,
+        })
+        n = cache.done()
+        if n:
+            log(f"断点续传：已有 {n} 片缓存，命中的片直接跳过识别")
+        resume_info = cache.stats()
+
     tracks = None
     if prov.kind == "cloud":
         log(f"识别源：{prov.name}（云端）")
@@ -932,7 +1064,7 @@ def run_pipeline(src: Path, model_key: str = "paraformer", do_clean: bool = True
         _emit(progress, 88, "云端识别完成")
     else:
         item = transcribe(wav, cfg, hotword, device, language, log, progress,
-                          on_slice=live_cb)
+                          on_slice=live_cb, cache=cache)
     dur = time.time() - t0
 
     meta = {
@@ -1060,6 +1192,9 @@ def run_pipeline(src: Path, model_key: str = "paraformer", do_clean: bool = True
         })
         log(f"口语清理完成：{len(cues_in)}→{len(kept)} 条")
 
+    # 【新增 v2.14】把本轮命中/补跑片数带回界面，续跑不再是「悄悄变快」
+    if cache is not None:
+        result["resume"] = cache.stats()
     result["outdir"] = outdir
     _emit(progress, 100, "完成")
     return result

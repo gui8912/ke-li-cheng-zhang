@@ -132,7 +132,9 @@ def static_tests():
     web = (BASE / "web/index.html").read_text(encoding="utf-8")
 
     print("[transcribe.py：逐片上报，成稿路径不动]")
-    ok("run_pipeline 增加 on_slice", "on_slice=None) -> dict:" in tr)
+    # 【修改 v2.14】签名后面又多了 resume 参数，写死 "on_slice=None) -> dict:"
+    # 会失配；改成同时确认「参数还在」与「确实传给了 transcribe」，语义不放松。
+    ok("run_pipeline 增加 on_slice", "on_slice=None" in tr and "on_slice=live_cb" in tr)
     ok("Paraformer 每片上报", "_publish_slice(on_slice, i, total, sents)" in tr)
     ok("Qwen3 每片用字级时间戳分句", "align_sentences(text, ts_ms)" in tr)
     ok("整段推理完成时也推一次", 'if sents:\n            _publish_slice(on_slice, 0, 1, sents)' in tr)

@@ -199,10 +199,25 @@ def config_and_docs():
     ok("README 2.12 核对表", "## 2.12" in txt("README.md")
        and "invalid_api_key" in txt("README.md"))
     ok("速查已加两家", "Qwen/Qwen3-8B（免费）" in txt("课理成章.txt"))
-    ok("服务端版本 2.12", '"version": "2.12"' in txt("server.py"))
+    # 【修改 v2.14】原来写死 "2.12"，每次升级都要改一次断言（v2.11 时踩过）。
+    # 改成「不低于 2.12」：既守住这轮能力没倒退，也不会因为版本号前进误报。
+    _v = txt("server.py").split('"version": "', 1)[1].split('"', 1)[0]
+    _p = _v.split(".")
+    ok("服务端版本 ≥ 2.12", len(_p) >= 2
+       and (int(_p[0]), int(_p[1])) >= (2, 12), _v)
     hub = Path("D:/Tools/服务台/services.json")
     if hub.exists():
-        ok("服务台版本 2.12", '"version": "2.12"' in hub.read_text(encoding="utf-8"))
+        # 【修改 v2.14】同样改成「不低于 2.12」，避免升级后被写死的版本号卡住。
+        # 按 id 精确取本工具的条目：services.json 里还有别的服务，取第一个
+        # "version" 会读错对象；utf-8-sig 是为了兼容 Windows 下自带的 BOM。
+        import json as _json
+        _hs = _json.loads(hub.read_text(encoding="utf-8-sig"))
+        _item = next((s for s in _hs.get("services", [])
+                      if s.get("id") == "ke-li-cheng-zhang"), {})
+        _hv = str(_item.get("version") or "0")
+        _hp = _hv.split(".")
+        ok("服务台版本 ≥ 2.12", len(_hp) >= 2
+           and (int(_hp[0]), int(_hp[1])) >= (2, 12), _hv)
 
 
 def cloud_smoke():

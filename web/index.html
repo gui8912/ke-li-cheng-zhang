@@ -561,6 +561,8 @@
   <!-- 【新增 v2.4】首页即可查阅说明书：静态页由 samples/gen_manual.py 生成 -->
   <!-- 【新增 v2.5】术语表可视化编辑：错词校正 / 简称表 / 识别热词 -->
   <button class="lo-tx" id="btnGloss" title="维护错词校正、简称膨胀与识别热词；改完立即生效（热词只影响新任务）">术语表</button>
+  <!-- 【新增 v2.14】OCR 挖专名：从课件画面里找法规名 / 条款号 / 机构名，人工勾选才入热词表 -->
+  <button class="lo-tx" id="btnOcrTerms" title="扫描课件画面，挖出法规名、条款号、机构名等专名；只出候选，勾选后才加入识别热词">OCR 挖专名</button>
   <!-- 【新增 v2.5】配置与词库备份：重装 / 迁移时带走自己养的词表和设置 -->
   <button class="lo-tx" id="btnBackup" title="导出 / 导入词表与设置（不含音视频与字幕稿）">备份</button>
   <button class="lo-tx" id="btnManual" title="打开使用说明书（8 章：批量夜间 / 模型设置 / 成本 / 排障）">使用说明</button>
@@ -635,7 +637,13 @@
       </div>
       <div class="wavewrap" id="waveWrap" hidden>
         <canvas id="wave"></canvas>
-        <div class="wavehint"><span>点击定位 · Ctrl+滚轮缩放 · 双击全览</span><span id="waveDur"></span></div>
+        <!-- 【新增 v2.14】波形打点：用播放头 / 点击 / 拖边界改当前句起止时间 -->
+        <div id="waveTools" style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-top:4px">
+          <button id="btnWaveStart" title="把当前字幕的起点设为播放头位置（快捷键 [）；只改时间，不改文字">[ 设起点</button>
+          <button id="btnWaveEnd" title="把当前字幕的终点设为播放头位置（快捷键 ]）；只改时间，不改文字">] 设终点</button>
+          <span class="mini" id="waveCueInfo" style="color:var(--muted);font-size:var(--fs-11)"></span>
+        </div>
+        <div class="wavehint"><span>点击定位 · Alt/Shift+点击设起/终点 · 拖粗边界微调 · Ctrl+滚轮缩放 · 双击全览</span><span id="waveDur"></span></div>
       </div>
     </div>
     <div class="card" style="margin-top:14px">
@@ -904,6 +912,36 @@
       <span class="ghint" id="glossHint"></span>
       <button id="glossReload">放弃修改</button>
       <button class="primary" id="glossSave">保存</button>
+    </div>
+  </div>
+</div>
+
+<!-- 【新增 v2.14】OCR 挖专名：候选清单 + 人工勾选 + 精确追加到识别热词 -->
+<div class="mask" id="ocrMask">
+  <div class="modal wide" style="width:min(920px,96vw)">
+    <h3>OCR 挖专名<span class="sub">课件画面里的法规名 / 条款号 / 机构名，勾选后才写入词表</span>
+      <button id="ocrClose" style="margin-left:auto">关闭</button>
+    </h3>
+    <div class="body">
+      <div class="note" id="ocrNote">正在读取课件列表…</div>
+      <div class="gtest" style="flex-wrap:wrap">
+        <select id="ocrVideo" style="flex:1 1 260px;min-width:0"></select>
+        <label class="chk">每 <input id="ocrInterval" type="number" min="5" max="300" value="45" style="width:64px"> 秒一帧</label>
+        <label class="chk">最多 <input id="ocrFrames" type="number" min="1" max="120" value="40" style="width:64px"> 帧</label>
+        <button class="primary" id="ocrScan">开始扫描</button>
+        <button id="ocrRescan" title="忽略上次扫描结果，重新抽帧识别">重扫</button>
+      </div>
+      <div class="note" id="ocrProgress" hidden></div>
+      <div class="gbar" style="display:flex;align-items:center;gap:12px;flex-wrap:wrap">
+        <label class="chk"><input type="checkbox" id="ocrAll"> 全选</label>
+        <label class="chk"><input type="checkbox" id="ocrHideExisting"> 隐藏词表里已有的</label>
+        <span id="ocrMeta" style="color:var(--muted);font-size:var(--fs-11);margin-left:auto"></span>
+      </div>
+      <div id="ocrList" style="max-height:340px;overflow:auto;border:1px solid var(--line);border-radius:var(--r-6)"></div>
+    </div>
+    <div class="foot">
+      <span class="ghint">只出候选、不自动改词表；抽帧写在临时目录，扫完即删，不产生课件副本。</span>
+      <button class="primary" id="ocrApply">加入识别热词</button>
     </div>
   </div>
 </div>
@@ -1271,6 +1309,10 @@ const state = {
   demo: location.search.includes('demo=1'),
   fileName:'', fileSize:0, filePath:'',
   peaks:null, waveBase:null, waveView:{start:0, end:0}, waveDragging:false,
+  /* 【新增 v2.14】波形打点：拖的是当前句的起止边界，只改时间不改文字。
+     waveDragEdge = 'start' | 'end' | null；waveEditIdx 记住开始拖时那一句，
+     播放头继续走动也不会把改动写到别的句子上。 */
+  waveDragEdge:null, waveEditIdx:-1,
   align:null, alignMode:'script',
   saveTimer:null, saving:false,
   /* 【新增 v2.12-p9】编辑态落盘的本地镜像：
@@ -1929,13 +1971,47 @@ function buildWaveBase(){
   const css = getComputedStyle(document.documentElement);
   const line = css.getPropertyValue('--line-strong').trim() || '#c7ccd4';
   const primary = css.getPropertyValue('--primary').trim() || '#2563eb';
-  ctx.strokeStyle = line; ctx.globalAlpha = .45;
+  const t2x = t => (t - t0)/span*w;
+  /* 【新增 v2.14】波形打点可视化：
+     ① 当前句整段淡底色，一眼看清这段字幕占了多少时间；
+     ② 每句起点实线（原有）+ 终点虚线（新增），切点不再只能靠猜；
+     ③ 当前句起止各画一条粗手柄，鼠标靠近就能拖。识别中只读，不画手柄。 */
+  const ci = state.cur;
+  const cur = (ci >= 0 && ci < state.cues.length) ? state.cues[ci] : null;
+  if(cur){
+    const xa = t2x(cur.start), xb = t2x(cur.end);
+    if(xb > 0 && xa < w){
+      ctx.fillStyle = primary; ctx.globalAlpha = .10;
+      ctx.fillRect(Math.max(0, xa), 0, Math.min(w, xb) - Math.max(0, xa), h);
+      ctx.globalAlpha = 1;
+    }
+  }
+  ctx.strokeStyle = line; ctx.globalAlpha = .45; ctx.lineWidth = 1;
+  ctx.setLineDash([]);
   for(const c of state.cues){
     if(c.start < t0 || c.start > t0+span) continue;
-    const x = (c.start - t0)/span*w;
+    const x = t2x(c.start);
     ctx.beginPath(); ctx.moveTo(x,0); ctx.lineTo(x,h); ctx.stroke();
   }
+  ctx.setLineDash([2,3]);
+  for(const c of state.cues){
+    if(c.end < t0 || c.end > t0+span) continue;
+    const x = t2x(c.end);
+    ctx.beginPath(); ctx.moveTo(x,0); ctx.lineTo(x,h); ctx.stroke();
+  }
+  ctx.setLineDash([]);
   ctx.globalAlpha = 1;
+  if(cur && !state.liveMode){
+    ctx.strokeStyle = primary; ctx.lineWidth = 2;
+    ctx.fillStyle = primary;
+    for(const t of [cur.start, cur.end]){
+      const x = t2x(t);
+      if(x < -4 || x > w + 4) continue;
+      ctx.beginPath(); ctx.moveTo(x,0); ctx.lineTo(x,h); ctx.stroke();
+      ctx.fillRect(x-4, 0, 8, 6);       // 顶部小方块 = 可拖的把手
+    }
+    ctx.lineWidth = 1;
+  }
   ctx.fillStyle = primary;
   const n = d.mins.length;
   // modified(v1.2): 原来把整段波形平铺到全画布，完全忽略 waveView；
@@ -1981,18 +2057,117 @@ function paintWave(){
 
 function drawWave(){ buildWaveBase(); paintWave(); }
 
-function waveSeek(e){
-  const cv = $('#wave'); if(!cv || !state.peaks) return;
+/* 【新增 v2.14】波形打点：只改当前句的 start / end，绝不改文字。
+   字幕轨仍是「识别原文 + 字级时间戳」，打点属于人工校对时间轴，
+   走原有的 snapshot / 编辑态落盘，撤销（Ctrl+Z）也照常可用。 */
+function waveTimeAt(e){
+  const cv = $('#wave'); if(!cv || !state.peaks) return null;
   const rect = cv.getBoundingClientRect();
   const x = Math.max(0, Math.min(rect.width, e.clientX - rect.left));
   const v = state.waveView, dur = state.peaks.duration || 1;
   const span = Math.max(0.01, (v.end||dur)-v.start);
-  seek(v.start + (x/rect.width)*span);
-  paintWave();
+  return Math.max(0, Math.min(dur, v.start + (x/rect.width)*span));
 }
-$('#wave').onpointerdown = e=>{ state.waveDragging = true; waveSeek(e); };
-$('#wave').onpointermove = e=>{ if(state.waveDragging) waveSeek(e); };
-window.addEventListener('pointerup', ()=>state.waveDragging = false);
+function waveXAt(t){
+  const cv = $('#wave'); if(!cv || !state.peaks) return -999;
+  const rect = cv.getBoundingClientRect();
+  const v = state.waveView, dur = state.peaks.duration || 1;
+  const span = Math.max(0.01, (v.end||dur)-v.start);
+  return (t - v.start)/span*rect.width;
+}
+function waveSeek(e){
+  const t = waveTimeAt(e); if(t === null) return;
+  seek(t); paintWave();
+}
+function updateWaveCueInfo(){
+  const el = $('#waveCueInfo'); if(!el) return;
+  const c = state.cues[state.cur];
+  if(!c){ el.textContent = state.cues.length ? '先点一句字幕，再打点' : ''; return; }
+  el.textContent = `第 ${state.cur + 1} 句 · ${(+c.start).toFixed(3)}s → ${(+c.end).toFixed(3)}s`
+    + (state.liveMode ? ' · 识别中只读' : '');
+}
+function setCueEdge(which, t){
+  if(state.liveMode){ toast('识别中的实时预览是只读的，成稿后再打点'); return; }
+  const i = state.cur, c = state.cues[i];
+  if(!c){ toast('先在字幕列表里点一句，再打点'); return; }
+  const dur = (state.peaks && state.peaks.duration) || 1e9;
+  const v = Math.max(0, Math.min(dur, +Number(t).toFixed(3)));
+  if(!isFinite(v)) return;
+  const MIN = 0.05;
+  if(which === 'start') c.start = Math.max(0, Math.min(v, +(c.end - MIN).toFixed(3)));
+  else c.end = Math.min(dur, Math.max(v, +(c.start + MIN).toFixed(3)));
+  drawCues();
+  state.cur = i;       // drawCues 末尾会把 cur 重置成 -1，这里恢复，否则波形底色消失
+  document.querySelectorAll('.cue').forEach((el, n)=>el.classList.toggle('active', n === i));
+  state.dirty = true;
+  snapshot('波形打点：' + (which === 'start' ? '设起点' : '设终点'));
+  drawWave(); updateWaveCueInfo();
+  toast(`第 ${i+1} 句${which === 'start' ? '起点' : '终点'}已设为 ${v.toFixed(3)}s（只改时间）`);
+}
+function waveEdgeHit(x){
+  const i = state.cur, c = state.cues[i];
+  if(state.liveMode || !c || !state.peaks) return null;
+  const TOL = 7;
+  const ds = Math.abs(x - waveXAt(c.start)), de = Math.abs(x - waveXAt(c.end));
+  if(ds <= TOL && de <= TOL) return ds <= de ? 'start' : 'end';
+  if(ds <= TOL) return 'start';
+  if(de <= TOL) return 'end';
+  return null;
+}
+function waveDragTo(e){
+  const c = state.cues[state.waveEditIdx];
+  if(!c || !state.waveDragEdge) return;
+  const t = waveTimeAt(e); if(t === null) return;
+  const dur = state.peaks.duration || 1e9;
+  const v = +t.toFixed(3), MIN = 0.05;
+  if(state.waveDragEdge === 'start') c.start = Math.max(0, Math.min(v, c.end - MIN));
+  else c.end = Math.min(dur, Math.max(v, c.start + MIN));
+  drawWave(); updateWaveCueInfo();    // 拖拽中不重建字幕列表，避免卡顿与丢焦点
+}
+$('#wave').onpointerdown = e=>{
+  if(!state.peaks) return;
+  if(e.altKey || e.shiftKey){
+    e.preventDefault();
+    const t = waveTimeAt(e);
+    if(t !== null) setCueEdge(e.altKey ? 'start' : 'end', t);
+    return;
+  }
+  const rect = $('#wave').getBoundingClientRect();
+  const edge = waveEdgeHit(e.clientX - rect.left);
+  if(edge){
+    state.waveDragEdge = edge; state.waveEditIdx = state.cur;
+    e.preventDefault();
+    return;
+  }
+  state.waveDragging = true; waveSeek(e);
+};
+$('#wave').onpointermove = e=>{
+  if(state.waveDragEdge){ waveDragTo(e); return; }
+  if(state.waveDragging){ waveSeek(e); return; }
+  const rect = $('#wave').getBoundingClientRect();
+  $('#wave').style.cursor = waveEdgeHit(e.clientX - rect.left) ? 'ew-resize' : 'crosshair';
+};
+window.addEventListener('pointerup', ()=>{
+  state.waveDragging = false;
+  if(state.waveDragEdge){
+    const edge = state.waveDragEdge, i = state.waveEditIdx;
+    state.waveDragEdge = null;
+    drawCues();
+    state.cur = i;     // 同上：drawCues 会重置 cur
+    document.querySelectorAll('.cue').forEach((el, n)=>el.classList.toggle('active', n === i));
+    state.dirty = true;
+    snapshot('波形打点：拖' + (edge === 'start' ? '起点' : '终点'));
+    drawWave(); updateWaveCueInfo();
+  }
+});
+$('#btnWaveStart').onclick = ()=>{
+  if(state.player) setCueEdge('start', state.player.currentTime);
+  else toast('播放器还没就绪');
+};
+$('#btnWaveEnd').onclick = ()=>{
+  if(state.player) setCueEdge('end', state.player.currentTime);
+  else toast('播放器还没就绪');
+};
 $('#wave').ondblclick = ()=>{
   if(!state.peaks) return;
   state.waveView = {start:0, end:state.peaks.duration};
@@ -2041,6 +2216,9 @@ function setActive(idx){
     const el = document.querySelectorAll('.cue')[idx];
     if(el) el.scrollIntoView({block:'center', behavior:'smooth'});
   }
+  // 【新增 v2.14】当前句变了，波形上的淡底色 / 粗边界手柄要跟着换
+  updateWaveCueInfo();
+  if(state.peaks) drawWave();
 }
 $('#btnPlay').onclick = ()=>{ const p=state.player; if(!p)return;
   p.paused ? p.play() : p.pause(); };
@@ -3590,6 +3768,9 @@ function drawCues(){
     // 点时间输入框不跳（那是在改时间轴）；正在编辑文本时不跳（避免打断输入）。
     row.onclick = e=>{
       if(e.target.closest('.times') || e.target.isContentEditable) return;
+      // 【新增 v2.14】点一句就立刻把它设为当前句，波形底色 / 打点目标跟着换，
+      // 不必等播放器 timeupdate 回来（暂停时也能打点）。
+      setActive(i);
       if(typeof c.start === 'number') seek(c.start);
     };
 
@@ -3655,11 +3836,14 @@ function drawCues(){
       x.onkeydown = e=>{ if(e.key === 'Enter'){ e.preventDefault(); x.blur(); } };
     }
     row.appendChild(times); row.appendChild(x);
-    row.onclick = ()=>{ seek(c.start); };
+    /* 【删除 v2.14】原来这里还有一句 row.onclick = ()=>{ seek(c.start); }，
+       它会**覆盖**上面那条带「点时间输入框不跳 / setActive 高亮」的处理，
+       导致点时间码也会误跳转。逻辑已统一到上方的 row.onclick，此处不再重复赋值。 */
     frag.appendChild(row);
   });
   box.appendChild(frag);
-  state.cur = -1;
+  state.cur = -1;      // 重绘后 active 类丢失，等 onTick / 点击重新定位
+  updateWaveCueInfo(); // 【新增 v2.14】
 }
 
 /* ---------- 查找替换 ---------- */
@@ -5506,6 +5690,172 @@ window.addEventListener('beforeunload', e=>{
   if(state.dirty){ e.preventDefault(); e.returnValue = ''; }
 });
 
+/* ---------- 【新增 v2.14】OCR 挖专名 ----------
+   借鉴 vsum 的「OCR 抽帧核对画面专名」，但按本项目的红线改了：
+   扫描只产出候选清单，绝不自动写词表；只有用户勾选并点「加入识别热词」
+   才走 /api/ocr/apply → glossary.apply_changes 精确追加到 hotwords。
+   抽帧是临时文件，服务端扫完即删，不产生课件副本。 */
+const ocrState = {key:'', timer:null, rows:[], cached:false};
+
+function ocrStopPoll(){
+  if(ocrState.timer){ clearInterval(ocrState.timer); ocrState.timer = null; }
+}
+function ocrMeta(){
+  const boxes = [...document.querySelectorAll('#ocrList input[type=checkbox]')];
+  const n = boxes.filter(x=>x.checked).length;
+  $('#ocrMeta').textContent = `显示 ${boxes.length} 个候选 · 已勾 ${n} 个`;
+}
+function renderOcrList(){
+  const box = $('#ocrList'); box.innerHTML = '';
+  const hide = $('#ocrHideExisting').checked;
+  const rows = ocrState.rows.filter(r => !hide || !r.existing);
+  if(!rows.length){
+    box.innerHTML = '<div class="note" style="padding:14px">还没有候选。'
+      + '点「开始扫描」；若扫完仍为空，可缩短抽帧间隔或取消「隐藏词表里已有的」。</div>';
+    $('#ocrMeta').textContent = '';
+    return;
+  }
+  for(const r of rows){
+    const row = document.createElement('label');
+    row.style.cssText = 'display:flex;align-items:center;gap:10px;padding:7px 10px;'
+      + 'border-bottom:1px solid var(--line);cursor:pointer;font-size:var(--fs-12)';
+    const cb = document.createElement('input');
+    cb.type = 'checkbox'; cb.value = r.text;
+    // 默认勾「不在词表里、不是条款号、不是泛词」的专名；
+    // 条款号当热词意义不大，「质量管理」这类泛词也不该自动塞进词表，都由用户判断
+    cb.checked = !r.existing && r.kind !== '条款号' && !r.generic;
+    cb.onchange = ocrMeta;
+    const kind = document.createElement('span');
+    kind.textContent = r.kind;
+    kind.style.cssText = 'flex:0 0 52px;color:var(--muted)';
+    const word = document.createElement('span');
+    word.textContent = r.text;
+    word.style.cssText = 'flex:1 1 auto;word-break:break-all';
+    if(r.existing) word.style.color = 'var(--faint)';
+    const cnt = document.createElement('span');
+    cnt.textContent = '×' + r.count + (r.existing ? ' · 已有' : '')
+      + (r.generic ? ' · 泛词' : '');
+    cnt.style.cssText = 'flex:0 0 auto;color:var(--faint)';
+    row.append(cb, kind, word, cnt);
+    row.title = r.example || '';
+    box.appendChild(row);
+  }
+  ocrMeta();
+}
+
+$('#btnOcrTerms').onclick = async ()=>{
+  $('#ocrMask').classList.add('show');
+  try{
+    const d = await fetch('/api/ocr/videos').then(r=>r.json());
+    const sel = $('#ocrVideo'); sel.innerHTML = '';
+    const list = d.videos || [];
+    if(!list.length){
+      sel.innerHTML = '<option value="">media/ 里没有视频课件</option>';
+    }else{
+      for(const v of list){
+        const o = document.createElement('option');
+        o.value = v.name;
+        o.textContent = (v.name.length > 58 ? v.name.slice(0,58) + '…' : v.name)
+          + `（${(v.size/1048576).toFixed(0)}MB）`;
+        sel.appendChild(o);
+      }
+    }
+    $('#ocrNote').textContent = `识别引擎：${d.engine || '未知'} · 可选 ${list.length} 个视频课件`
+      + '（纯音频课件没有画面，无法扫描）';
+    $('#ocrScan').disabled = !d.ok || !list.length;
+    $('#ocrRescan').disabled = !d.ok || !list.length;
+  }catch(e){
+    $('#ocrNote').textContent = '读不到课件列表：' + e.message
+      + '（若服务还是旧版，重启服务后再试）';
+    $('#ocrScan').disabled = true; $('#ocrRescan').disabled = true;
+  }
+};
+$('#ocrClose').onclick = ()=>{
+  ocrStopPoll();
+  $('#ocrMask').classList.remove('show');
+};
+$('#ocrAll').onchange = e=>{
+  for(const b of document.querySelectorAll('#ocrList input[type=checkbox]')) b.checked = e.target.checked;
+  ocrMeta();
+};
+$('#ocrHideExisting').onchange = renderOcrList;
+
+async function pollOcr(){
+  if(!ocrState.key) return;
+  let d;
+  try{
+    d = await fetch('/api/ocr/status?key=' + encodeURIComponent(ocrState.key)).then(r=>r.json());
+  }catch(e){ return; }
+  if(d.status === 'running'){
+    $('#ocrProgress').textContent = (d.stage || '扫描中')
+      + (d.total ? ` · ${d.done}/${d.total}` : '') + ' …（画面识别较慢，可先去做别的）';
+    return;
+  }
+  ocrStopPoll();
+  if(d.status === 'error'){
+    $('#ocrProgress').textContent = '扫描失败：' + (d.error || '未知错误');
+    return;
+  }
+  if(d.status === 'done'){
+    const r = d.result || {};
+    ocrState.rows = Array.isArray(r.candidates) ? r.candidates : [];
+    ocrState.cached = !!d.cached;
+    $('#ocrProgress').textContent = `扫描完成：${r.frames || 0} 帧 · ${r.lines || 0} 行文字 · `
+      + `${ocrState.rows.length} 个候选 · ${r.engine || ''}`
+      + (d.cached ? '（上次结果，点「重扫」可重来）' : '');
+    renderOcrList();
+  }
+}
+
+async function startOcr(force){
+  const name = $('#ocrVideo').value;
+  if(!name){ toast('请先选一个视频课件'); return; }
+  const body = {
+    name,
+    interval: Math.max(5, Math.min(300, +$('#ocrInterval').value || 45)),
+    max_frames: Math.max(1, Math.min(120, +$('#ocrFrames').value || 40)),
+    force: !!force
+  };
+  $('#ocrProgress').hidden = false;
+  $('#ocrProgress').textContent = '提交扫描…';
+  try{
+    const d = await fetch('/api/ocr/scan', {
+      method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify(body)
+    }).then(r=>r.json());
+    if(d.error){ $('#ocrProgress').textContent = '扫描失败：' + d.error; return; }
+    ocrState.key = d.key;
+    ocrStopPoll();
+    ocrState.timer = setInterval(pollOcr, 1200);
+    pollOcr();
+  }catch(e){ $('#ocrProgress').textContent = '扫描失败：' + e.message; }
+}
+$('#ocrScan').onclick = ()=>startOcr(false);
+$('#ocrRescan').onclick = ()=>startOcr(true);
+
+$('#ocrApply').onclick = async ()=>{
+  const words = [...document.querySelectorAll('#ocrList input[type=checkbox]:checked')]
+    .map(x=>x.value);
+  if(!words.length){ toast('请先勾选要加入的专名'); return; }
+  if(!confirm(`把选中的 ${words.length} 个专名追加到「识别热词」？\n\n`
+    + '只影响新任务的识别；错词校正表、简称表不动。\n'
+    + '已完成的稿子可点「按新词表重跑当前稿」应用。')) return;
+  try{
+    const d = await fetch('/api/ocr/apply', {
+      method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({words})
+    }).then(r=>r.json());
+    if(d.error){ toast('加入失败：' + d.error); return; }
+    toast(d.note || `已加入 ${d.added} 个热词`);
+    for(const w of (d.words || [])){
+      const it = ocrState.rows.find(x=>x.text === w);
+      if(it) it.existing = true;
+    }
+    gloss.loaded = false;       // 术语表弹窗下次打开会重新拉
+    renderOcrList();
+  }catch(e){ toast('加入失败：' + e.message); }
+};
+
 /* ---------- 快捷键 ---------- */
 document.addEventListener('keydown', e=>{
   const tag = (e.target.tagName||'').toLowerCase();
@@ -5523,6 +5873,9 @@ document.addEventListener('keydown', e=>{
   else if(e.key === 'ArrowRight'){ e.preventDefault(); if(p) seek(p.currentTime+5); }
   else if(e.key === 'ArrowUp'){ e.preventDefault(); jump(-1); }
   else if(e.key === 'ArrowDown'){ e.preventDefault(); jump(1); }
+  /* 【新增 v2.14】波形打点快捷键：播放头停在哪，就把它设成当前句的起 / 终点 */
+  else if(e.key === '['){ e.preventDefault(); if(p) setCueEdge('start', p.currentTime); }
+  else if(e.key === ']'){ e.preventDefault(); if(p) setCueEdge('end', p.currentTime); }
   else if((e.ctrlKey||e.metaKey) && e.key === 'f'){ e.preventDefault(); $('#btnFind').click(); }
 });
 

@@ -38,6 +38,8 @@ WEB = BASE / "web"
 RULES = BASE / "rules" / "filler_words.json"
 JOBS = OUT / "_jobs"
 PEAKS = OUT / "_peaks"
+SLICES = OUT / "_slices"     # 【新增 v2.14】识别分片缓存（断点续传）
+OCRDIR = OUT / "_ocr"        # 【新增 v2.14】OCR 挖专名候选清单
 
 # 【新增 v2.9】端口：默认 7870；被占用就顺延，最多试 30 个。
 # 实际端口写进 out/_port.txt，供 batch_add.py / 测试脚本发现。
@@ -55,7 +57,7 @@ POS_MIN = 5             # 开头 5 秒内不记，免得存一堆 0
 POS_TAIL = 15           # 距结尾 15 秒内视为看完，下次从头
 POS_LOCK = threading.Lock()
 
-for d in (MEDIA, OUT, WEB, JOBS, PEAKS):
+for d in (MEDIA, OUT, WEB, JOBS, PEAKS, SLICES, OCRDIR):
     d.mkdir(parents=True, exist_ok=True)
 
 # 【新增 v2.9】端口决策必须放在导入 transcribe / funasr 之前：
@@ -88,6 +90,8 @@ import glossary as GLOSS        # noqa: E402  【新增 v2.5】术语表可视�
 import backup as BK            # noqa: E402  【新增 v2.5】配置与词库备份 / 迁移
 import edit_state as ES        # noqa: E402  【新增 v2.12-p9】校对中的编辑态落盘
 import live_state as LS        # noqa: E402  【新增 v2.12-p10】逐片实时预览缓冲
+import slice_cache as SC       # noqa: E402  【新增 v2.14】识别分片缓存 / 断点续传
+import ocr_terms as OT         # noqa: E402  【新增 v2.14】课件画面 OCR 挖专名
 
 REV = OUT / "rev"
 
@@ -684,6 +688,8 @@ def _worker(task_id: str):
             # 【新增 v1.6】逐条变更（原文/清理后/变更类型），界面据此做 diff 预览。
             # 注意 result 不落盘，重启后这里为空，前端会提示「重新清理一次生成」。
             "cue_changes": r.get("cue_changes") or [],
+            # 【新增 v2.14】本轮命中 / 补跑片数；没有缓存时为空，前端不显示
+            "resume": r.get("resume"),
         }
         task["status"] = "done"
         task["finished"] = time.time()
@@ -784,6 +790,11 @@ def _queue_loop():
 
 
 _load_jobs()
+# 【新增 v2.14】启动时清掉过期分片缓存，只动 out/_slices 下带 _meta.json 的自家目录
+try:
+    SC.prune(SLICES)
+except Exception as _exc:
+    print(f"[slices] 清理跳过：{_exc}", flush=True)
 threading.Thread(target=_queue_loop, daemon=True, name="asr-queue").start()
 
 
@@ -1394,6 +1405,16 @@ def _retry_task(tid: str):
     t["path"] = str(src)                     # 顺手自愈成当前工程路径
     t.update(status="queued", logs=[], error=None, result=None,
              started=None, finished=None, progress=None)
+    # 【新增 v2.14】重试前先看有没有同课件的未完成分片缓存，把「会跳过几片」
+    # 直接写进日志，用户不用等跑到一半才确认续跑生效。
+    try:
+        cands = [c for c in SC.list_caches(SLICES)
+                 if c["source"] == src.name and c["done"] > 0]
+        if cands:
+            n = max(c["done"] for c in cands)
+            t["logs"] = [f"断点续传：检测到 {n} 片已完成识别，重试将跳过这些片"]
+    except Exception:
+        pass
     _persist(tid)
     JOB_Q.put(tid)
     return True, "", _queue_pos(tid)
@@ -1953,12 +1974,14 @@ def api_health():
     这里不会被 CPU 任务阻塞。
     """
     running = [t for t in TASKS.values() if t.get("status") == "running"]
-    return {"ok": True, "version": "2.12",      # modified(v2.12): 新增两家润色模型预设 + 各家关思考适配
+    return {"ok": True, "version": "2.14",      # 【修改 v2.14】分片续传 / OCR 挖专名 / 波形打点
             # 【新增 v2.12-p9】前端据此确认服务端是否已支持编辑态落盘。
             # 静态页会先于服务重启更新，没有这个标记时前端退回只写导出稿。
             "edit_state": True,
             # 【新增 v2.12-p10】逐片实时预览能力标记
             "live": True,
+            # 【新增 v2.14】静态页会先于服务重启更新，前端据此判断新能力是否可用
+            "slice_resume": True, "ocr_terms": True, "wave_marks": True,
             "queued": sum(1 for t in TASKS.values() if t.get("status") == "queued"),
             "running": len(running),
             "tasks": len(TASKS), "uploads": len(UPLOADS),
@@ -1969,6 +1992,161 @@ def api_health():
                             and p.get("ready")],
             # 【新增 v1.7】本地润色模型是否就绪（只查文件与依赖，不加载）
             "llm": LP.available()[0]}
+
+
+# ─────────── 【新增 v2.14】识别分片缓存：查看 / 手动清理 ───────────
+#
+# 缓存是「识别原文 + 字级时间戳」的小文本，不是音频副本；完成任务后保留，
+# 下次重跑同一节课可以秒级复用。只在这里提供清理入口，绝不自动删用户源文件。
+
+@app.get("/api/slices")
+def api_slices():
+    return {"items": SC.list_caches(SLICES), "root": str(SLICES)}
+
+
+@app.delete("/api/slices")
+def api_slices_clear(key: str = ""):
+    """清一份缓存。key 必须显式给出，且只认带自家 _meta.json 的目录。"""
+    if not key:
+        return JSONResponse({"error": "请指定要清理的缓存 key"}, status_code=400)
+    if not SC.clear_key(SLICES, key):
+        return JSONResponse({"error": "没找到这份缓存（或目录不属本工具）"}, status_code=404)
+    return {"ok": True, "key": key}
+
+
+# ─────────── 【新增 v2.14】课件画面 OCR 挖专名 ───────────
+#
+# 红线：扫描只产出候选清单，**绝不自动改词表**。只有用户在弹窗里勾选并点
+# 「加入识别热词」，才会走 /api/ocr/apply → glossary.apply_changes 精确追加。
+# terms/ 是用户多年维护的领域词表，工具不许自作主张。
+
+OCR_JOBS = {}                 # key -> {status, stage, done, total, result/error}
+OCR_LOCK = threading.Lock()
+
+
+def _ocr_video(name: str):
+    """只认 media/ 下真实存在的视频文件名，杜绝路径穿越。"""
+    p = MEDIA / str(name or "")
+    if not _inside(p, MEDIA) or not p.is_file():
+        return None
+    if p.suffix.lower() not in OT.VIDEO_EXT:
+        return None
+    return p
+
+
+@app.get("/api/ocr/videos")
+def api_ocr_videos():
+    ok, why = OT.available()
+    return {"ok": ok, "engine": why, "videos": OT.list_videos(MEDIA)}
+
+
+@app.get("/api/ocr/result")
+def api_ocr_result(key: str = ""):
+    d = OT.load_result(OCRDIR, key)
+    if not d:
+        return JSONResponse({"error": "没有这份扫描结果"}, status_code=404)
+    return {"ok": True, "cached": True, "result": d}
+
+
+@app.get("/api/ocr/status")
+def api_ocr_status(key: str = ""):
+    with OCR_LOCK:
+        job = dict(OCR_JOBS.get(key) or {})
+    if not job:
+        d = OT.load_result(OCRDIR, key)
+        if d:
+            return {"status": "done", "cached": True, "result": d}
+        return {"status": "idle"}
+    return job
+
+
+def _ocr_worker(key: str, video: Path, interval: float, max_frames: int):
+    def prog(stage, done, total):
+        with OCR_LOCK:
+            j = OCR_JOBS.get(key)
+            if j:
+                j.update(stage=stage, done=done, total=total)
+    try:
+        r = OT.scan(video, OCRDIR, interval, max_frames, progress=prog)
+        with OCR_LOCK:
+            OCR_JOBS[key] = {"status": "done", "stage": "完成",
+                             "done": r["frames"], "total": r["frames"],
+                             "result": r}
+    except Exception as exc:
+        with OCR_LOCK:
+            OCR_JOBS[key] = {"status": "error", "error": str(exc),
+                             "trace": traceback.format_exc()[-1200:]}
+
+
+@app.post("/api/ocr/scan")
+def api_ocr_scan(payload: dict):
+    ok, why = OT.available()
+    if not ok:
+        return JSONResponse({"error": why}, status_code=400)
+    video = _ocr_video(payload.get("name") or "")
+    if video is None:
+        return JSONResponse({"error": "请选一个 media/ 里的视频课件"}, status_code=400)
+    key = OT.key_for(video)
+    with OCR_LOCK:
+        running = (OCR_JOBS.get(key) or {}).get("status") == "running"
+    if running:
+        return {"ok": True, "key": key, "status": "running"}
+    force = bool(payload.get("force"))
+    cached = None if force else OT.load_result(OCRDIR, key)
+    if cached:
+        with OCR_LOCK:
+            OCR_JOBS[key] = {"status": "done", "stage": "命中上次扫描结果",
+                             "done": cached.get("frames") or 0,
+                             "total": cached.get("frames") or 0,
+                             "result": cached, "cached": True}
+        return {"ok": True, "key": key, "status": "done", "cached": True}
+    with OCR_LOCK:
+        OCR_JOBS[key] = {"status": "running", "stage": "准备中",
+                         "done": 0, "total": 0}
+    try:
+        interval = float(payload.get("interval") or 45)
+        max_frames = int(payload.get("max_frames") or 40)
+    except (TypeError, ValueError):
+        interval, max_frames = 45.0, 40
+    threading.Thread(target=_ocr_worker, daemon=True,
+                     name="asr-ocr", args=(key, video, interval, max_frames)).start()
+    return {"ok": True, "key": key, "status": "running"}
+
+
+@app.post("/api/ocr/apply")
+def api_ocr_apply(payload: dict):
+    """用户点「加入识别热词」后才会调用；只追加，不覆盖、不动错词表。"""
+    words = payload.get("words") or []
+    if not isinstance(words, list) or not words:
+        return JSONResponse({"error": "没有勾选任何候选"}, status_code=400)
+    try:
+        snap = GLOSS.snapshot()
+        existing = {str(it.get("word") or "").strip()
+                    for it in snap["files"]["hotwords"]["items"]}
+    except Exception:
+        existing = set()
+    adds, seen = [], set()
+    for w in words[:80]:
+        w = str(w).strip()
+        if not (2 <= len(w) <= 40) or "=>" in w or w in existing or w in seen:
+            continue
+        seen.add(w)
+        adds.append({"word": w, "weight": 20})
+    if not adds:
+        return {"ok": True, "added": 0,
+                "note": "选中的词都已在识别热词表里，无需重复添加"}
+    try:
+        GLOSS.apply_changes({"kind": "hotwords", "adds": adds})
+        fresh = GLOSS.reload_caches()
+    except ValueError as exc:
+        return JSONResponse({"error": str(exc)}, status_code=400)
+    except OSError as exc:
+        return JSONResponse({"error": f"写入词表失败：{exc}"}, status_code=500)
+    return {"ok": True, "added": len(adds),
+            "words": [a["word"] for a in adds],
+            "note": "已追加到「识别热词」，只影响新任务的识别；"
+                    "已完成的稿子点「按新词表重跑当前稿」即可应用"
+                    + ("" if fresh else "（缓存刷新失败，重启服务后生效）")}
 
 
 # ─────────────────────── 【新增 v1.3】识别源与双轨整理稿 ───────────────────────
