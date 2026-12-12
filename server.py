@@ -2008,7 +2008,7 @@ def api_health():
     这里不会被 CPU 任务阻塞。
     """
     running = [t for t in TASKS.values() if t.get("status") == "running"]
-    return {"ok": True, "version": "2.15",      # 【修改 v2.15】匹配率 / 三档 / 空字幕门禁 / 句级锁
+    return {"ok": True, "version": "2.16",      # 【修改 v2.16】本地润色模型可选（SayIt-Polish 4B）
             # 【新增 v2.12-p9】前端据此确认服务端是否已支持编辑态落盘。
             # 静态页会先于服务重启更新，没有这个标记时前端退回只写导出稿。
             "edit_state": True,
@@ -2426,13 +2426,42 @@ def api_llm_status():
     """模型是否就绪。前端据此置灰按钮并写明原因，而不是点了等半天才失败。"""
     ok, detail = LP.available()
     cfg = CL.load_config()
+    m = LP.find_model()
+    actual = ""
+    if m is not None:
+        try:
+            actual = m.relative_to(LP.MODEL_DIR).as_posix()
+        except ValueError:
+            actual = m.name
     return {"available": ok, "detail": detail,
             "backend": "cloud" if cfg.get("enabled") else "local",
             "model_dir": str(LP.MODEL_DIR),
+            "local_model": (m.name if m else ""),
+            "local_model_path": actual,
             "max_input": LP.MAX_INPUT, "chunk_chars": LP.CHUNK_CHARS,
             "cloud_chunk_chars": LP.CLOUD_CHUNK_CHARS,
             "thinking": cfg.get("thinking") or "auto",
             "thinking_supported": CL.supports_thinking(cfg)}
+
+
+@app.get("/api/llm/local-models")
+def api_llm_local_models():
+    """【新增 v2.16】列出本地可用的 gguf，供「润色模型设置」下拉选择。
+
+    只读目录、不加载模型；current 是用户保存的选择（可能为空 = 自动），
+    actual 是当前真正会被 find_model() 选中的那个（把回落逻辑也算进去）。
+    """
+    cfg = CL.load_config()
+    m = LP.find_model()
+    actual = ""
+    if m is not None:
+        try:
+            actual = m.relative_to(LP.MODEL_DIR).as_posix()
+        except ValueError:
+            actual = m.name
+    return {"ok": True, "dir": str(LP.MODEL_DIR),
+            "current": str(cfg.get("local_model") or ""),
+            "actual": actual, "models": LP.list_local_models()}
 
 
 @app.get("/api/usage")

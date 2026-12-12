@@ -1181,7 +1181,10 @@
     <h3>润色模型设置<span class="sub">只处理讲稿文字，音频始终在本机</span></h3>
     <div class="body">
       <div class="note" style="margin-bottom:12px">
-        默认用<b>本地 Qwen3-4B</b>（零成本、零外传，但 1 小时课件的润色要跑几分钟）。
+        默认用<b>本地模型</b>（零成本、零外传，但 1 小时课件的润色要跑几分钟）；
+        本地目录里可以放多个 gguf，在「本地模型」里切换——例如
+        <b>SayIt-Polish 4B</b>（听写整理专用，去口误/同音纠错更对口）或
+        <b>Qwen3-4B</b>（通用，长句改写更稳）。
         要更快或想省本机 CPU，可在「预设」里选<b>智谱 GLM-4-Flash（免费）</b>、
         <b>硅基流动 Qwen3-8B（免费）</b>、<b>DeepSeek V4.1-Flash（低价）</b>或
         <b>美团 LongCat-2.5（1M 上下文）</b>。
@@ -1193,6 +1196,13 @@
           <option value="0">本地模型（默认）</option>
           <option value="1">云端 OpenAI 兼容模型</option>
         </select>
+      </div>
+      <!-- 【新增 v2.16】本地模型选择：多个 gguf 时不必改代码或挪文件 -->
+      <div class="cfgrow" id="localModelRow"><label>本地模型</label>
+        <div style="display:flex;flex-direction:column;gap:4px;flex:1">
+          <select id="localModel"></select>
+          <span id="localModelHint" class="qhint"></span>
+        </div>
       </div>
       <div class="cfgrow"><label>预设</label>
         <select id="cloudPreset"></select>
@@ -2888,6 +2898,31 @@ $('#llmMask').onclick = e=>{
 $('#btnLlmAgain').onclick = openLlmResult;
 
 /* ---------- 【新增 v2.2】云端润色模型设置 ---------- */
+/* 【新增 v2.16】本地模型列表：读 /api/llm/local-models，供下拉切换。
+   空值 = 自动（优先 Q4_K_M），与 v2.15 以前的行为一致。 */
+async function loadLocalModels(){
+  try{
+    const d = await (await fetch('/api/llm/local-models')).json();
+    const sel = $('#localModel');
+    sel.innerHTML = '';
+    const auto = document.createElement('option');
+    auto.value = '';
+    auto.textContent = d.actual ? `自动（当前：${d.actual}）` : '自动（目录里第一个 Q4_K_M）';
+    sel.appendChild(auto);
+    for(const m of (d.models || [])){
+      const o = document.createElement('option');
+      o.value = m.path;
+      o.textContent = `${m.name}（${m.size_mb} MB）`;
+      sel.appendChild(o);
+    }
+    sel.value = d.current || '';
+    $('#localModelHint').textContent = (d.models || []).length
+      ? `共 ${d.models.length} 个 gguf · ${d.dir}`
+      : `目录里没有 gguf：${d.dir}（可用 ASR_LLM_DIR 换目录）`;
+  }catch(e){
+    $('#localModelHint').textContent = '读取本地模型列表失败';
+  }
+}
 function cloudForm(){
   return {
     enabled: $('#cloudEnabled').value === '1',
@@ -2900,10 +2935,14 @@ function cloudForm(){
     currency: $('#cloudCurrency').value,
     // 【新增 v2.7】DeepSeek 默认不思考；非 DeepSeek 端点后端会忽略该字段
     thinking: $('#cloudNoThink').checked ? 'off' : 'auto',
+    // 【新增 v2.16】本地模型（相对模型目录），云端模式下保存也不影响
+    local_model: $('#localModel').value,
   };
 }
 function cloudFill(st, keepKey){
   $('#cloudEnabled').value = st.enabled ? '1' : '0';
+  // 【新增 v2.16】本地模型行只在「本地」后端时显示
+  $('#localModelRow').style.display = st.enabled ? 'none' : '';
   const sel = $('#cloudPreset'); sel.innerHTML = '';
   for(const p of (st.presets || [])){
     const o = document.createElement('option');
@@ -2930,6 +2969,7 @@ function cloudFill(st, keepKey){
 async function openCloudCfg(){
   $('#cloudMask').classList.add('show');
   try{
+    await loadLocalModels();                 // 【新增 v2.16】先备好下拉再填表单
     const st = await (await fetch('/api/cloud/status')).json();
     cloudFill(st);
     $('#cloudFoot').textContent = st.enabled ? '当前：云端模型' : '当前：本地模型';
@@ -2943,6 +2983,10 @@ function cloudResult(msg, ok){
 $('#btnRevLlmCfg').onclick = openCloudCfg;
 $('#cloudClose').onclick = ()=>$('#cloudMask').classList.remove('show');
 $('#cloudMask').onclick = e=>{ if(e.target.id === 'cloudMask') $('#cloudMask').classList.remove('show'); };
+/* 【新增 v2.16】后端切到云端时隐藏本地模型行（云端不用它） */
+$('#cloudEnabled').onchange = ()=>{
+  $('#localModelRow').style.display = $('#cloudEnabled').value === '1' ? 'none' : '';
+};
 $('#cloudPreset').onchange = async ()=>{
   try{
     const d = await (await fetch('/api/cloud/preset', {method:'POST',
@@ -2986,8 +3030,13 @@ $('#cloudSave').onclick = async ()=>{
     // 否则用户会以为「填了 Key 保存不上」。
     if(!d.enabled && d.masked_key)
       cloudResult('✓ 密钥已保存（本模型）。当前仍是本地模型，要用云端润色请把「后端」切到云端', true);
-    else
-      cloudResult(d.enabled ? `✓ 已切换到 ${d.model}` : '✓ 已回到纯本地模型', true);
+    else if(d.enabled)
+      cloudResult(`✓ 已切换到 ${d.model}`, true);
+    else{
+      // 【新增 v2.16】本地模式把选中的模型名报出来，方便确认切换生效
+      const opt = $('#localModel').selectedOptions[0];
+      cloudResult('✓ 已回到本地模型' + (opt && opt.value ? `：${opt.textContent}` : '（自动）'), true);
+    }
     refreshLlmStatus();            // 刷新「LLM 润色」按钮的可用状态
   }catch(e){ cloudResult('保存失败：' + e, false); }
 };

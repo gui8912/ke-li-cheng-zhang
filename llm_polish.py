@@ -150,6 +150,15 @@ def _extract_out(raw: str) -> str:
     m = re.search(r"<out>\s*(.*?)\s*</out>", raw or "", re.S)
     body = m.group(1) if m else (raw or "")
     body = re.sub(r"<think.*?</think\s*>", "", body, flags=re.S)
+    # 【新增 v2.16】SayIt-Polish 这类「自适应思考」模型会先输出
+    # `\n\n\n`，再用 `<transcript>…` 把正文原样包回来（它训练时的
+    # 输入就是这个壳）。不清掉这两样，正文没问题也会被回显检测误杀。
+    # 只剥开头的思考块；正文里偶然出现 `</think>` 不受影响。
+    body = re.sub(r"^\s*.*?</think>\s*", "", body, flags=re.S)
+    body = re.sub(r"</?think\s*>", "", body)
+    body = body.strip()
+    body = re.sub(r"^\s*<transcript>\s*", "", body)
+    body = re.sub(r"\s*</transcript>\s*$", "", body)
     body = body.strip()
     body = re.sub(r"^```[a-z]*\s*", "", body)
     body = re.sub(r"```$", "", body).strip()
@@ -213,27 +222,65 @@ _RUN_LOCK = threading.Lock()      # llama.cpp 同一实例不能并发推理，�
 
 # ---------------------------------------------------------------- 模型管理
 
-_MODEL_CACHE = {"path": None, "at": 0.0}
+_MODEL_CACHE = {"path": None, "at": 0.0, "pref": ""}
+
+
+def _local_pref() -> str:
+    """【新增 v2.16】读用户选的本地模型（相对 MODEL_DIR）；读不到就当没选。"""
+    try:
+        import cloud_llm as CL
+        return str(CL.load_config().get("local_model") or "").strip().replace("\\", "/")
+    except Exception:
+        return ""
+
+
+def list_local_models() -> list:
+    """【新增 v2.16】列 MODEL_DIR 下所有 gguf，供「润色模型设置」下拉。"""
+    out = []
+    if not MODEL_DIR.exists():
+        return out
+    try:
+        for p in sorted(MODEL_DIR.rglob("*.gguf")):
+            if not p.is_file():
+                continue
+            try:
+                rel = p.relative_to(MODEL_DIR).as_posix()
+            except ValueError:
+                rel = p.name
+            out.append({"path": rel, "name": p.name,
+                        "size_mb": round(p.stat().st_size / 1048576, 1)})
+    except OSError:
+        pass
+    return out
 
 
 def find_model():
-    """找 gguf：优先 Q4_K_M，其次任意 gguf。找不到返回 None，不抛异常。
+    """找 gguf：指定优先 → 其次 Q4_K_M → 最后任意 gguf。找不到返回 None。
 
     【修改 v1.8】结果缓存 30 秒。`/api/llm/status` 每次请求都会走到这里，
     模型目录下文件多时 rglob 要几十毫秒；状态查询是高频调用（页面加载、
     服务台探活），没必要每次都扫盘。
+    【新增 v2.16】缓存键加入用户选择，切换模型后不用等 30 秒；
+    指定的文件被删时不报错，按老规则回落，润色不至于整个不可用。
     """
+    pref = _local_pref()
     now = time.monotonic()
     cached = _MODEL_CACHE["path"]
-    if cached and now - _MODEL_CACHE["at"] < 30:
+    if (cached and _MODEL_CACHE.get("pref") == pref
+            and now - _MODEL_CACHE["at"] < 30):
         p = Path(cached)
         return p if p.exists() else None
     if not MODEL_DIR.exists():
         return None
+    if pref:
+        p = MODEL_DIR / pref
+        if p.is_file():
+            _MODEL_CACHE.update(path=str(p), at=now, pref=pref)
+            return p
     for pat in ("*Q4_K_M*.gguf", "*.gguf"):
         cands = sorted(MODEL_DIR.rglob(pat))
         if cands:
-            _MODEL_CACHE["path"], _MODEL_CACHE["at"] = str(cands[0]), now
+            _MODEL_CACHE.update(path=str(cands[0]), at=now, pref=pref)
             return cands[0]
     return None
 

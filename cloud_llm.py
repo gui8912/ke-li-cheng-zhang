@@ -115,6 +115,10 @@ DEFAULTS = {
     # 实测 746 字一块的 reasoning 吃掉 1033 token，2400 上限会把正文挤断。
     # 关闭方式（官方文档）：请求体 thinking={"type":"disabled"}。
     "thinking": "off",
+    # 【新增 v2.16】本地润色模型选择：相对 D:\AI\models\llm 的 gguf 路径。
+    # 空串表示沿用旧行为（优先 *Q4_K_M*.gguf）。用户可以同时放多个模型
+    # （Qwen3-4B / SayIt-Polish 4B 等），在「润色模型设置」里切换。
+    "local_model": "",
 }
 
 
@@ -188,7 +192,8 @@ def save_config(data):
     cur = load_config()
     cfg = json.loads(json.dumps(cur))          # 深拷贝，别把 keys 改到缓存上
     for k in ("enabled", "preset", "base_url", "model", "price_in",
-              "price_out", "currency", "timeout", "max_tokens", "thinking"):
+              "price_out", "currency", "timeout", "max_tokens", "thinking",
+              "local_model"):
         if k in data:
             cfg[k] = data[k]
     preset = str(cfg.get("preset") or "glm-4-flash")
@@ -210,6 +215,14 @@ def save_config(data):
     cfg["enabled"] = bool(cfg["enabled"])
     cfg["base_url"] = str(cfg["base_url"] or "").strip().rstrip("/")
     cfg["model"] = str(cfg["model"] or "").strip()
+    # 【新增 v2.16】本地模型只记「相对 MODEL_DIR 的 .gguf 路径」：
+    # 拒绝绝对路径 / 盘符 / ..，避免配置被改后读到模型目录以外的文件。
+    lm = str(cfg.get("local_model") or "").strip().replace("\\", "/")
+    if lm:
+        if (not lm.lower().endswith(".gguf") or ".." in lm
+                or lm.startswith("/") or ":" in lm or len(lm) > 200):
+            raise ValueError("本地模型要填 D:/AI/models/llm 下的 .gguf 相对路径")
+    cfg["local_model"] = lm
     if cfg["enabled"]:
         if not cfg["base_url"].startswith(("http://", "https://")):
             raise ValueError("接口地址要以 http:// 或 https:// 开头")
