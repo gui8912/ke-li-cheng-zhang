@@ -1276,12 +1276,65 @@
           每个预设的 Key 分开保存，互不覆盖；<b>本说明不含任何明文密钥</b>。
         </div>
       </details>
+      <!-- 【新增 v2.18】模型包状态 / 国内镜像回退 / 清单更新检查 -->
+      <details style="margin-top:10px" id="packDetails">
+        <summary class="qhint">【v2.18】模型包状态 / 国内镜像回退 / 清单更新</summary>
+        <div style="padding:8px 4px;line-height:1.8">
+          <div class="qhint" style="margin-bottom:8px">
+            按 <code>assets/model-catalog.json</code> 逐文件对账；
+            缺文件或哈希不符时按<b>国内 modelscope 优先、HF 兜底</b>的顺序补下，
+            每个文件都校验 SHA-256 与体积下限，通过才落盘。
+            <b>绝不覆盖校验通过的现存文件</b>，也不会自动下载大文件。
+          </div>
+          <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:8px">
+            <button id="packCheck">检查状态</button>
+            <button id="packUpdate">检查清单更新</button>
+            <button id="packDry">预演修复</button>
+            <button id="packRepair">修复缺失文件</button>
+          </div>
+          <div id="packOut" class="qhint" style="white-space:pre-wrap;max-height:200px;overflow:auto">点「检查状态」看本机模型清单与待补文件。</div>
+        </div>
+      </details>
     </div>
     <div class="foot">
       <span class="qhint" style="margin-right:auto" id="cloudFoot"></span>
+      <button id="cloudCompare">模型对比</button>
       <button id="cloudTest">测试连接</button>
       <button id="cloudSave" class="primary">保存</button>
       <button id="cloudClose">关闭</button>
+    </div>
+  </div>
+</div>
+
+<!-- 【新增 v2.18】模型对比：同段文字跑多个模型，走正式 polish 流程 -->
+<div class="mask" id="cmpMask">
+  <div class="modal" style="width:min(920px,95vw)">
+    <h3>模型对比<span class="sub">同一段文字，正式润色流程，结果只作预览不落盘</span></h3>
+    <div class="body">
+      <div class="note" style="margin-bottom:10px">
+        勾选本机 gguf（最多 3 个），用同一段文字分别跑正式的 <b>LLM 润色</b>流程，
+        比耗时、字数保留、语气词残留与红线检查。模型靠<b>注入实例</b>切换，
+        不改润色设置、不动字幕与时间轴。本地 4B 约 27 秒 / 600 字，选多个要等一会儿。
+      </div>
+      <div class="cfgrow"><label>模型</label>
+        <div id="cmpModels" class="qhint" style="flex:1;display:flex;flex-direction:column;gap:4px"></div>
+      </div>
+      <div class="cfgrow"><label></label>
+        <label class="chk" style="margin:0"><input type="checkbox" id="cmpCloud"> 同时对比当前云端模型（需已启用并填了 Key）</label>
+      </div>
+      <div class="cfgrow" style="align-items:flex-start"><label>测试文本</label>
+        <textarea id="cmpText" spellcheck="false" style="flex:1;height:110px;resize:vertical"></textarea>
+      </div>
+      <div style="display:flex;align-items:center;gap:8px;margin:8px 0">
+        <button id="cmpRun" class="primary">开始对比</button>
+        <button id="cmpUseDoc" title="把当前原稿前 600 字填进测试框">用当前原稿</button>
+        <span id="cmpStage" class="qhint"></span>
+      </div>
+      <div id="cmpOut"></div>
+    </div>
+    <div class="foot">
+      <span class="qhint" style="margin-right:auto">语气词为同口径粗计数，只用于横向比较</span>
+      <button id="cmpClose">关闭</button>
     </div>
   </div>
 </div>
@@ -2981,6 +3034,152 @@ function cloudResult(msg, ok){
   b.textContent = msg; b.style.color = ok ? 'var(--ok)' : 'var(--danger)';
 }
 $('#btnRevLlmCfg').onclick = openCloudCfg;
+
+/* ---------- 【新增 v2.18】模型包状态 / 国内镜像回退 / 清单更新 ---------- */
+function packOut(txt){ $('#packOut').textContent = txt; }
+async function packCheck(){
+  packOut('正在对账…');
+  try{
+    const d = await (await fetch('/api/models/status')).json();
+    if(d.error){ packOut('读取失败：' + d.error); return; }
+    const lines = [
+      `清单 v${d.version} · ${d.generatedFor} · ${d.summary.ok}/${d.summary.total} 项完好 · 待补 ${d.summary.need_files} 个文件`,
+      '镜像顺序：' + d.mirrors.join(' → ')];
+    for(const x of d.items){
+      const tag = {ok:'OK',missing:'缺失',incomplete:'不全',hash_bad:'哈希不符'}[x.state] || x.state;
+      lines.push(`  [${tag}] ${x.title}（${x.id}）` +
+        (x.need.length ? ` · 需补 ${x.need.slice(0,4).join('、')}` +
+          (x.need.length > 4 ? ` 等 ${x.need.length} 个` : '') : ''));
+    }
+    packOut(lines.join('\n'));
+  }catch(e){ packOut('检查失败：' + e); }
+}
+async function packUpdate(){
+  packOut('正在检查远端清单…');
+  try{
+    const d = await (await fetch('/api/models/update-check')).json();
+    packOut(`远端：${d.reachable ? '可达' : '不可达'} · ${d.message}` +
+      (d.changes.length ? '\n' + d.changes.map(c => '  - ' + c).join('\n') : '') +
+      '\n（只报告差异，不自动覆盖本地清单）');
+  }catch(e){ packOut('检查失败：' + e); }
+}
+function packRenderRepair(r, dry){
+  if(!r){ packOut('任务结束，但没有拿到结果'); return; }
+  const lines = [`${dry ? '预演' : '修复'}：成功 ${r.ok} · 失败 ${r.failed}`];
+  for(const row of r.rows){
+    if(row.dry_run) lines.push(`  ${row.id} / ${row.file} → ${row.would_use}`);
+    else if(row.ok) lines.push(`  ${row.id} / ${row.file} ✓ ${(row.bytes/1048576).toFixed(1)} MB / ${row.elapsed}s · ${row.used.split('/')[2]}`);
+    else lines.push(`  ${row.id} / ${row.file} ✗ ${row.error || ''}`);
+  }
+  lines.push(`修复后：${r.after.ok}/${r.after.total} 项完好，待补 ${r.after.need_files} 个文件`);
+  packOut(lines.join('\n'));
+}
+async function packRepair(dry){
+  if(!dry && !confirm('将从国内镜像下载缺失或哈希不符的模型文件，可能占用较多空间与带宽。确定继续？')) return;
+  packOut(dry ? '正在预演…' : '已开始修复，正在轮询进度…');
+  try{
+    const d = await (await fetch('/api/models/repair', {method:'POST',
+      headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({dry_run:dry})})).json();
+    if(d.error){ packOut('无法开始：' + d.error); return; }
+    let n = 0;
+    const timer = setInterval(async ()=>{
+      n++;
+      try{
+        const p = await (await fetch('/api/models/repair/progress')).json();
+        packOut(`修复中（${n}）· ${p.stage || '准备中'}${p.error ? ' · ' + p.error : ''}`);
+        if(!p.busy){ clearInterval(timer); packRenderRepair(p.result, dry); }
+      }catch(e){ clearInterval(timer); packOut('轮询失败：' + e); }
+    }, 1500);
+  }catch(e){ packOut('启动失败：' + e); }
+}
+$('#packCheck').onclick = packCheck;
+$('#packUpdate').onclick = packUpdate;
+$('#packDry').onclick = ()=>packRepair(true);
+$('#packRepair').onclick = ()=>packRepair(false);
+
+/* ---------- 【新增 v2.18】模型对比 ---------- */
+let cmpTimer = null;
+function cmpUseDoc(){
+  const src = (rv.versions[0] || '').trim() ||
+    (Array.isArray(state.cues) ? state.cues.map(c => c.text || '').join('\n') : '');
+  $('#cmpText').value = src.slice(0, 600);
+  if(!$('#cmpText').value.trim()) toast('当前没有可用原稿，可手动粘贴一段文字');
+}
+async function openCompare(){
+  $('#cmpMask').classList.add('show');
+  try{
+    const d = await (await fetch('/api/llm/local-models')).json();
+    const box = $('#cmpModels'); box.innerHTML = '';
+    if(!d.models.length) box.textContent = '本地目录里没有 gguf：' + d.dir;
+    for(const m of d.models){
+      const lab = document.createElement('label');
+      lab.className = 'chk'; lab.style.margin = '0';
+      const cb = document.createElement('input');
+      cb.type = 'checkbox'; cb.value = m.path;
+      cb.checked = box.children.length < 2;      // 默认勾前两个，打开就能跑
+      lab.appendChild(cb);
+      lab.appendChild(document.createTextNode(` ${m.name}（${m.size_mb} MB）`));
+      box.appendChild(lab);
+    }
+  }catch(e){ $('#cmpModels').textContent = '读取本地模型列表失败'; }
+  if(!$('#cmpText').value.trim()) cmpUseDoc();
+}
+function cmpRender(r){
+  const box = $('#cmpOut');
+  if(!r){ box.innerHTML = '<div class="qhint">对比结束但没有拿到结果</div>'; return; }
+  const rows = r.rows || [];
+  let html = `<div class="qhint" style="margin:6px 0">原文 ${r.chars} 字 · 语气词 ${r.filler_src} 次 · ${r.finished_at || ''}</div>`;
+  const heads = ['模型','耗时','字数','保留','语气词','硬检查','警告','保留原文块'];
+  html += '<table style="width:100%;border-collapse:collapse;font-size:12px"><thead><tr>' +
+    heads.map(h => `<th style="text-align:left;border-bottom:1px solid var(--line);padding:6px 4px">${h}</th>`).join('') +
+    '</tr></thead><tbody>';
+  for(const x of rows){
+    if(!x.ok){
+      html += `<tr><td colspan="8" style="padding:6px 4px;color:var(--danger)">${esc(x.label)} ✗ ${esc(x.error || '')}</td></tr>`;
+      continue;
+    }
+    html += `<tr><td style="padding:6px 4px">${esc(x.label)}</td><td>${x.elapsed}s</td>` +
+      `<td>${x.chars}</td><td>${(x.keep_ratio*100).toFixed(0)}%</td><td>${x.filler}</td>` +
+      `<td>${x.hard ? `<span style="color:var(--danger)">${x.hard}</span>` : '0'}</td>` +
+      `<td>${x.warn}</td><td>${x.fallback_chunks}/${x.chunks}</td></tr>`;
+  }
+  html += '</tbody></table>';
+  for(const x of rows){
+    if(!x.ok) continue;
+    html += `<details style="margin-top:8px"><summary class="qhint">查看输出：${esc(x.label)}</summary>` +
+      `<pre style="white-space:pre-wrap;font-size:12px;line-height:1.8;max-height:280px;overflow:auto">${esc(x.polished || '')}</pre></details>`;
+  }
+  box.innerHTML = html;
+}
+async function cmpRun(){
+  const models = Array.from($('#cmpModels').querySelectorAll('input:checked')).map(x => x.value);
+  const text = $('#cmpText').value.trim();
+  if(!text){ toast('请先填一段测试文本'); return; }
+  if(!models.length && !$('#cmpCloud').checked){ toast('至少勾一个本地模型或云端'); return; }
+  const btn = $('#cmpRun'); btn.disabled = true;
+  $('#cmpOut').innerHTML = '';
+  try{
+    const d = await (await fetch('/api/llm/compare', {method:'POST',
+      headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({text, models, include_cloud:$('#cmpCloud').checked})})).json();
+    if(d.error){ toast(d.error); btn.disabled = false; return; }
+    if(cmpTimer) clearInterval(cmpTimer);
+    cmpTimer = setInterval(async ()=>{
+      try{
+        const p = await (await fetch('/api/llm/compare/result')).json();
+        $('#cmpStage').textContent = p.busy ? `${p.stage || '准备中'}（${p.done}/${p.total}）` : (p.stage || '');
+        if(p.error) $('#cmpStage').textContent += ' · ' + p.error;
+        if(!p.busy){ clearInterval(cmpTimer); cmpTimer = null; btn.disabled = false; cmpRender(p.result); }
+      }catch(e){ clearInterval(cmpTimer); cmpTimer = null; btn.disabled = false; }
+    }, 1200);
+  }catch(e){ toast('启动失败：' + e); btn.disabled = false; }
+}
+$('#cloudCompare').onclick = openCompare;
+$('#cmpUseDoc').onclick = cmpUseDoc;
+$('#cmpRun').onclick = cmpRun;
+$('#cmpClose').onclick = ()=>$('#cmpMask').classList.remove('show');
+$('#cmpMask').onclick = e=>{ if(e.target.id === 'cmpMask') $('#cmpMask').classList.remove('show'); };
 $('#cloudClose').onclick = ()=>$('#cloudMask').classList.remove('show');
 $('#cloudMask').onclick = e=>{ if(e.target.id === 'cloudMask') $('#cloudMask').classList.remove('show'); };
 /* 【新增 v2.16】后端切到云端时隐藏本地模型行（云端不用它） */

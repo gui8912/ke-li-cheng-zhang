@@ -344,6 +344,26 @@ def release():
         _LLM = None
 
 
+def load_local(rel_path, log=print):
+    """【新增 v2.18】加载一个**独立**的本地模型实例，供「模型对比」用。
+
+    不改 cloud_llm.json、不写 _LLM 缓存、不影响 find_model() 的选择；
+    用完由调用方释放。路径安全规则与 save_config 的 local_model 一致。
+    """
+    rel = str(rel_path or "").strip().replace("\\", "/")
+    parts = Path(rel).parts
+    if (not rel or not rel.lower().endswith(".gguf") or rel.startswith("/")
+            or ":" in rel or ".." in parts or len(rel) > 200):
+        raise ValueError("本地模型路径不合法（只接受模型目录内的相对 gguf 路径）")
+    p = MODEL_DIR / rel
+    if not p.is_file():
+        raise ValueError(f"找不到模型文件：{rel}")
+    from llama_cpp import Llama
+    log(f"加载模型 {p.name}（{p.stat().st_size / 1048576:.0f} MB，"
+        f"{THREADS} 线程，仅本次对比）")
+    return Llama(model_path=str(p), n_ctx=N_CTX, n_threads=THREADS, verbose=False)
+
+
 # 【新增 v2.17】空闲自动卸载（借鉴 Voxt 的 10 分钟 unload）
 # 以前只有手动 release：切到云端或不用了，2.4 GB 内存一直占着。
 # 用「最后使用时间 + 忙闲计数」判断，正在润色（长稿可能超 10 分钟）绝不释放。
@@ -547,11 +567,13 @@ def _tail_present(part: str, tail: str) -> bool:
     return part.rstrip("。！？!?…；;，, ").endswith(core)
 
 
-def polish(text, log=print, progress=None):
+def polish(text, log=print, progress=None, llm=None, model_label=None):
     """润色整段讲稿。返回 {source, polished, tail, audit, diff, chunks, elapsed, model}。
 
     【新增 v2.4】progress(done, total, stage) 每块回调，服务端据此提供
     /api/llm/progress 给前端轮询；长稿不再是一个没有任何反馈的黑盒 POST。
+    【新增 v2.18】llm 可注入已构造好的实例（「模型对比」用它跑指定模型），
+    model_label 用于回报该实例的名字；不传时行为与以前完全一致，走 _ensure()。
     """
     def emit(done, total, stage):
         mark_used()                     # 【新增 v2.17】每块刷新，长稿不会被误判空闲
@@ -569,7 +591,7 @@ def polish(text, log=print, progress=None):
         # 现在这里只是防滥用 / 防内存失控的总量上限。
         raise ValueError(f"文本 {len(text)} 字，超过硬上限 {MAX_INPUT} 字，"
                          f"可用 ASR_LLM_MAX_CHARS 调整")
-    llm = _ensure(log)
+    llm = llm if llm is not None else _ensure(log)
     # 【新增 v2.7】云端用大块（3000 字），本地小模型仍用 700 字。
     is_cloud = hasattr(llm, "estimate")
     limit = CLOUD_CHUNK_CHARS if is_cloud else CHUNK_CHARS
@@ -654,7 +676,7 @@ def polish(text, log=print, progress=None):
         # 前端据此给更醒目的提示（首块往往是整稿最长、最容易概括的一块）。
         "first_chunk_fallback": first_fallback,
         "elapsed": round(time.time() - t0, 1),
-        "model": getattr(llm, "model_name", None) or (m.name if m else ""),
+        "model": model_label or getattr(llm, "model_name", None) or (m.name if m else ""),
         "backend": "cloud" if usage else "local",
         "usage": usage,
         "usage_total": usage_total,   # 【新增 v2.13】累计用量看板（仅云端）

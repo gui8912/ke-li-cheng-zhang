@@ -87,3 +87,24 @@ CPU 不支持 AVX2
 - 不自动下载、不自动删除、不自动改配置：自检只报告，处置由人决定。
 - 大文件默认不算哈希：13 GB 全量 SHA-256 要几十秒，日常自检没必要；
   需要完整性校验时再跑 --hash。
+
+九、v2.18 新增：模型包对账与镜像回退
+------------------------------------------------
+新增项目根目录 model_packs.py（命令行工具）与界面「润色模型设置 →
+模型包状态 / 国内镜像回退 / 清单更新」折叠区。命令：
+    python model_packs.py check          逐文件对账（毫秒级，不读大文件）
+    python model_packs.py verify        对账 + 校验已登记 SHA-256
+    python model_packs.py update        只读比对远端清单，只报告不覆盖
+    python model_packs.py repair        按镜像顺序补齐缺失/损坏文件
+    python model_packs.py repair --dry-run    只列将尝试的镜像，不下载
+    python model_packs.py repair --id asr-funasr-sensevoice    只修指定条目
+
+镜像顺序写在 assets/model-catalog.json 顶层 mirrors：
+国内 modelscope 的 resolve/master 优先，huggingface 的 resolve/main 兜底；
+只有显式登记 hfRepo 的条目才走 HF（iic/ 这类仓库名两边不通用）。
+每个文件下载到 .part，SHA-256 与 minBytes 都通过才原子替换；
+目标必须落在 modelRoots 之内；绝不覆盖校验通过的现存文件。
+catalogUrl 指向 GitHub 上的清单，只做差异报告，不自动覆盖本地清单。
+
+自检仍只报告、不下载；「自动更新」指清单可检查更新 + 文件可按需补齐，
+所有网络动作都要在界面点按钮或跑命令行，后台不会偷偷下大文件。

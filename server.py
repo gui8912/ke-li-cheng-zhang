@@ -2008,7 +2008,7 @@ def api_health():
     这里不会被 CPU 任务阻塞。
     """
     running = [t for t in TASKS.values() if t.get("status") == "running"]
-    return {"ok": True, "version": "2.17",      # 【修改 v2.17】改口规则 / 热词回声 / 空闲卸载 / 模型哈希
+    return {"ok": True, "version": "2.18",      # 【修改 v2.18】模型包镜像回退 / 模型对比产品化
             # 【新增 v2.12-p9】前端据此确认服务端是否已支持编辑态落盘。
             # 静态页会先于服务重启更新，没有这个标记时前端退回只写导出稿。
             "edit_state": True,
@@ -2462,6 +2462,115 @@ def api_llm_local_models():
     return {"ok": True, "dir": str(LP.MODEL_DIR),
             "current": str(cfg.get("local_model") or ""),
             "actual": actual, "models": LP.list_local_models()}
+
+
+# ─────────── 【新增 v2.18】模型包状态 / 镜像修复 / 模型对比 ───────────
+# 两个后台作业都只在用户显式点按钮时启动，状态放内存、接口只读可轮询。
+# 下载与推理都要几十秒到几分钟，用线程跑，首页与任务轮询不受影响。
+_MODEL_JOB = {"busy": False, "stage": "", "done": 0, "total": 0,
+              "result": None, "error": ""}
+_CMP_JOB = {"busy": False, "stage": "", "done": 0, "total": 0,
+            "result": None, "error": ""}
+_JOB_LOCK = threading.Lock()
+
+
+def _start_job(state, worker, name):
+    """通用起线程：同一个作业不允许并发，异常只记进状态、不拖垮服务。"""
+    with _JOB_LOCK:
+        if state["busy"]:
+            return False
+        state.update(busy=True, stage="准备中", done=0, total=0,
+                     result=None, error="")
+    def run():
+        try:
+            worker()
+        except Exception as exc:
+            state.update(error=f"{exc.__class__.__name__}: {exc}", stage="失败")
+        finally:
+            state["busy"] = False
+    threading.Thread(target=run, daemon=True, name=name).start()
+    return True
+
+
+@app.get("/api/models/status")
+def api_models_status():
+    """【新增 v2.18】清单 ↔ 磁盘对账（默认不读大文件算哈希，毫秒级）。"""
+    import model_packs as MP
+    try:
+        return {"ok": True, **MP.inspect()}
+    except Exception as exc:
+        return JSONResponse({"error": f"读取模型清单失败：{exc}"}, status_code=400)
+
+
+@app.get("/api/models/update-check")
+def api_models_update_check():
+    """【新增 v2.18】只读远端清单、比对差异；网络不通明确报「跳过」。"""
+    import model_packs as MP
+    return {"ok": True, **MP.check_update()}
+
+
+@app.post("/api/models/repair")
+def api_models_repair(payload: dict):
+    """【新增 v2.18】按国内镜像优先补齐缺失/损坏文件。必须显式点击才下载。"""
+    import model_packs as MP
+    ids = payload.get("ids") or None
+    dry = bool(payload.get("dry_run"))
+    def work():
+        def prog(name, done):
+            _MODEL_JOB.update(stage=name, done=done)
+        r = MP.repair(ids, dry_run=dry, progress=prog)
+        _MODEL_JOB.update(result=r, stage="完成" if not r["failed"] else "有失败项")
+    if not _start_job(_MODEL_JOB, work, "model-repair"):
+        return JSONResponse({"error": "已有修复任务在跑"}, status_code=409)
+    return {"ok": True, "message": "已开始" + ("（预演）" if dry else "（修复）")}
+
+
+@app.get("/api/models/repair/progress")
+def api_models_repair_progress():
+    return {"busy": _MODEL_JOB["busy"], "stage": _MODEL_JOB["stage"],
+            "done": _MODEL_JOB["done"], "total": _MODEL_JOB["total"],
+            "result": _MODEL_JOB["result"], "error": _MODEL_JOB["error"]}
+
+
+@app.post("/api/llm/compare")
+def api_llm_compare(payload: dict):
+    """【新增 v2.18】同段文字跑多个模型，走正式 polish 流程、注入实例不写配置。"""
+    import model_compare as MC
+    text = str(payload.get("text") or "").strip()
+    if not text:
+        return JSONResponse({"error": "没有可对比的文本"}, status_code=400)
+    if len(text) > LP.MAX_INPUT:
+        return JSONResponse({"error": f"文本超过硬上限 {LP.MAX_INPUT} 字"}, status_code=400)
+    allowed = {m["path"] for m in LP.list_local_models()}
+    targets = []
+    for p in payload.get("models") or []:
+        p = str(p or "").replace("\\", "/")
+        if p not in allowed:
+            return JSONResponse({"error": f"模型不在本地清单里：{p}"}, status_code=400)
+        targets.append({"kind": "local", "path": p, "label": Path(p).name})
+    if payload.get("include_cloud"):
+        cfg = CL.load_config()
+        if cfg.get("enabled") and cfg.get("api_key"):
+            targets.append({"kind": "cloud", "label": str(cfg.get("model") or "云端")})
+    if not targets:
+        return JSONResponse({"error": "至少要选一个本地模型（或勾选云端）"}, status_code=400)
+    if len(targets) > 3:
+        return JSONResponse({"error": "一次最多对比 3 个模型，避免占满本机 CPU"}, status_code=400)
+    def work():
+        def prog(done, total, stage):
+            _CMP_JOB.update(done=done, total=total, stage=stage)
+        _CMP_JOB["result"] = MC.run_compare(text, targets, progress=prog)
+        _CMP_JOB["stage"] = "完成"
+    if not _start_job(_CMP_JOB, work, "llm-compare"):
+        return JSONResponse({"error": "已有对比任务在跑"}, status_code=409)
+    return {"ok": True, "message": f"已开始对比 {len(targets)} 个模型"}
+
+
+@app.get("/api/llm/compare/result")
+def api_llm_compare_result():
+    return {"busy": _CMP_JOB["busy"], "stage": _CMP_JOB["stage"],
+            "done": _CMP_JOB["done"], "total": _CMP_JOB["total"],
+            "result": _CMP_JOB["result"], "error": _CMP_JOB["error"]}
 
 
 @app.get("/api/usage")
