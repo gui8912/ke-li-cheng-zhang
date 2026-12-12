@@ -1140,14 +1140,34 @@ def run_pipeline(src: Path, model_key: str = "paraformer", do_clean: bool = True
 
         # 文档走句子级（不按字幕断行，读起来是完整句子）
         doc, rows = [], []
+        # 【新增 v2.17】热词回声守卫：热词在无语音片段会被当成内容吐出来
+        # （Voxt 真实事故）。讲稿轨整行剔除，字幕轨一个字都不动。
+        echo_words, echo_dropped = [], []
+        try:
+            for line in HOTWORD_FILE.read_text(encoding="utf-8-sig").splitlines():
+                s = line.strip()
+                if s and not s.startswith("#"):
+                    w = s.split("|", 1)[0].strip()
+                    if w:
+                        echo_words.append(w)
+        except OSError:
+            pass
         for ln in out["txt"].read_text(encoding="utf-8").splitlines():
             if not ln.strip():
+                continue
+            hits = ct.hotword_echo(ln, echo_words)
+            if hits:
+                echo_dropped.append({"text": ln[:80], "hits": hits})
+                rows.append((ln, "", [("热词回声", "整行剔除", 1)],
+                             ["讲稿轨删除，字幕轨保留"]))
                 continue
             new, changes, warns = cleaner.clean(ln)
             if new.strip():
                 doc.append(new)
             if changes or warns:
                 rows.append((ln, new, changes, warns))
+        if echo_dropped:
+            log(f"热词回声：讲稿轨剔除 {len(echo_dropped)} 行（字幕轨保留原文）")
         clean_txt = outdir / f"{stem}.clean.txt"
         clean_txt.write_text("\n".join(doc), encoding="utf-8")
 
@@ -1187,6 +1207,13 @@ def run_pipeline(src: Path, model_key: str = "paraformer", do_clean: bool = True
                f"- 原文有内容却被删空：{len(gate['dropped'])} 行"]
         for d in gate["dropped"][:30]:
             rep.append(f"  - 第 {d['idx']} 条：{str(d['before']).replace('|', chr(92) + '|')}")
+        # 【新增 v2.17】热词回声：讲稿轨剔除了哪些行
+        if echo_dropped:
+            rep += ["", "## 热词回声（讲稿轨已剔除，字幕轨保留）", "",
+                    "| 命中热词 | 原文 |", "|---|---|"]
+            for e in echo_dropped[:50]:
+                rep.append(f"| {'、'.join(e['hits'])} | "
+                           f"{e['text'].replace('|', chr(92) + '|')} |")
         rep += ["", "## 逐条变更", "",
                "| 原文 | 清洗后 | 变更 | 告警 |", "|---|---|---|---|"]
         for orig, new, changes, warns in rows:
@@ -1207,6 +1234,8 @@ def run_pipeline(src: Path, model_key: str = "paraformer", do_clean: bool = True
             "cue_changes": cue_changes,
             # 【新增 v2.15】空字幕对账结论
             "gate": gate,
+            # 【新增 v2.17】热词回声：讲稿轨剔除的行（字幕轨未动）
+            "echo_dropped": echo_dropped,
         })
         log(f"口语清理完成：{len(cues_in)}→{len(kept)} 条")
 

@@ -80,6 +80,27 @@ _PUNCT = "，。！？；：、,.;:?!…"
 _HEAD_RE = r"(^|[%s\s])" % re.escape(_PUNCT)
 _TAIL_RE = r"(?=[%s\s]|$)" % re.escape(_PUNCT)
 
+# 【新增 v2.17】自我更正：「X，不对，是 Y」——说话人自己改口，保留后者。
+# 借鉴 Voxt 的清理评测：自我更正是第二大丢分点（占丢分 64%）。
+# 三条保守约束，避免把正常否定句整句删掉：
+#   1. 标记后必须有逗号（「不对，是」）；「不是我们造成的」不匹配；
+#   2. 旧值 ≤16 字、新值 ≤40 字；长句不处理，那多半是整句否定；
+#   3. 只在删完语气词之后跑：「第五款，嗯，不对，是第六款」此时已连成可匹配形式。
+_SELF_CORRECT_RE = re.compile(
+    r"(?P<old>[^，。；！？\n]{1,20})[，,][，,\s]*"
+    r"(?:不对|不是|哦不对|哦不是|说错了|我说错了)[，,][，,\s]*"
+    r"(?:是|应该是|改为|改成)\s*"
+    r"(?P<new>[^，。；！？\n]{1,40})")
+# 「这个文件是X，不对，是Y」里 X 前面的主语要留下，只替换「是」后面的部分。
+# 讲课里更常见的是「看一下第五款，不对，是第六款」——动词也留下，
+# 否则改完只剩「第六款」，谓语没了（实测）。
+_CORRECT_HEAD_RE = re.compile(
+    r"^(.*?(?:是|为|叫|写成|看一下|看看|讲一下|说一下|查一下|翻到|指的是))(.+)$")
+# 被更正项（core）的上限。超过这个长度多半是整句，不是改口；
+# 含「的」的也放过——「质量管理体系核查的流程和具体要求，不对，是……」
+# 是长定语，删掉会丢半句（真实课实测误伤）。
+_SELF_CORRECT_MAX_CORE = 12
+
 
 # ────────────────────────── 配置加载 ──────────────────────────
 
@@ -275,6 +296,10 @@ class Cleaner:
                 n = 0
             if n:
                 changes.append((name, f"×{n}", n))
+
+        # 【新增 v2.17】自我更正：放在语气词之后（「嗯」删掉模式才连得上）、
+        # 判别组之前（改口后剩下的句子再走自称/数量/解释判断）。
+        text = self._fix_self_correction(text, changes)
 
         # 3) 需要判断的七组
         text = self._guard_self_ref(text, changes)
@@ -472,6 +497,36 @@ class Cleaner:
         return text, total
 
     # ---------- 七组判别 ----------
+
+    # 【新增 v2.17】自我更正：保留说话人改口后的那一半
+    def _fix_self_correction(self, text: str, changes: list) -> str:
+        """把「X，不对，是 Y」改成「Y」，X 前的「是」主语保留。
+
+        「这个文件是 A，不对，是 B」→「这个文件是 B」：
+        X 里如果有「是/为/叫/写成」，只替换它后面的被更正项，主语不丢。
+        「不是」作否定的句子（没有逗号再接「不对/不是」）不会匹配。
+        """
+        if not (self.cfg.get("self_correction") or {}).get("enabled", True):
+            return text
+        if not _SELF_CORRECT_RE.search(text):
+            return text
+
+        def sub(m):
+            old, new = m.group("old").strip(), m.group("new").strip()
+            head, core = "", old
+            hm = _CORRECT_HEAD_RE.match(old)
+            if hm:
+                head, core = hm.group(1), hm.group(2).strip()
+            # 「不是 / 不对」本身没有可替换的名目，宁可不动
+            if not core or core in ("不是", "不对", "是"):
+                return m.group(0)
+            # 长定语 / 整句不是改口：放过，避免删掉半句（实测误伤）
+            if len(core) > _SELF_CORRECT_MAX_CORE or "的" in core:
+                return m.group(0)
+            changes.append(("自我更正", f"{old}→{head}{new}", 1))
+            return f"{head}{new}"
+
+        return _SELF_CORRECT_RE.sub(sub, text)
 
     def _guard_self_ref(self, text: str, changes: list) -> str:
         """我们/咱们：单位自称只建议改写；泛称引导删「我们」；其余不动"""
@@ -781,6 +836,51 @@ def main():
 
     print(f"删除比例 {ratio:.1f}%，{len(rows)} 条有改动，{len(suggestions)} 条待人工判断")
     print(f"输出目录：{outdir}")
+
+
+# ─────────── 【新增 v2.17】热词回声守卫 ───────────
+# 借鉴 Voxt 的真实事故（#24）：一段只有「嗯」和静音的音频，ASR 把整张
+# 热词表当成内容吐出来——「…这个文本处理还是很拉的。Voxt，Omni，SGLang。」
+# 热词本来是给识别的「提示」，模型在无语音时把它当成了要输出的话。
+#
+# 判据刻意保守：宁可漏判，也不误删正常讲课内容。
+#   1. 至少 3 个**不同**热词；
+#   2. 热词覆盖整行有效字 ≥85%；
+#   3. 整行 ≤60 字。
+# 「按照 A、B、C 的要求」这类真句子有「按照 / 的要求」，覆盖率到不了 85%。
+ECHO_MIN_WORDS = 3
+ECHO_MIN_COVER = 0.85
+ECHO_MAX_CHARS = 60
+
+
+def hotword_echo(text: str, hotwords) -> list:
+    """命中返回热词列表（去重，保持出现顺序）；不是回声返回 []。
+
+    hotwords 传字符串列表；少于 3 个热词时直接返回 []（判不了）。
+    """
+    words = [w for w in (hotwords or []) if w and len(w) >= 2]
+    if len(words) < ECHO_MIN_WORDS:
+        return []
+    s = str(text or "")
+    if not s or len(s) > ECHO_MAX_CHARS:
+        return []
+    eff = "".join(c for c in s if c not in _PUNCT)
+    if len(eff) < ECHO_MIN_WORDS * 2:
+        return []
+    rx = re.compile("|".join(sorted(set(words), key=len, reverse=True)))
+    ms = list(rx.finditer(s))
+    if not ms:
+        return []
+    uniq = []
+    for m in ms:
+        if m.group() not in uniq:
+            uniq.append(m.group())
+    if len(uniq) < ECHO_MIN_WORDS:
+        return []
+    covered = sum(len(m.group()) for m in ms)
+    if covered / max(1, len(eff)) < ECHO_MIN_COVER:
+        return []
+    return uniq
 
 
 # ─────────── 【新增 v2.15】空字幕门禁：清理后逐行对账 ───────────

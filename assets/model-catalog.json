@@ -14,16 +14,49 @@
       "path": "D:/AI/models/modelscope/Qwen/Qwen3-ASR-1___7B",
       "find": "Qwen3-ASR-1*",
       "files": [
-        { "path": "config.json", "minBytes": 1000 },
-        { "path": "model-00001-of-00002.safetensors", "minBytes": 4000000000 },
-        { "path": "model-00002-of-00002.safetensors", "minBytes": 400000000 },
-        { "path": "model.safetensors.index.json", "minBytes": 1000 },
-        { "path": "tokenizer_config.json", "minBytes": 1000 },
-        { "path": "vocab.json", "minBytes": 100000 },
-        { "path": "merges.txt", "minBytes": 100000 },
-        { "path": "preprocessor_config.json", "minBytes": 100 }
+        {
+          "path": "config.json",
+          "minBytes": 1000
+        },
+        {
+          "path": "model-00001-of-00002.safetensors",
+          "minBytes": 4000000000
+        },
+        {
+          "path": "model-00002-of-00002.safetensors",
+          "minBytes": 400000000
+        },
+        {
+          "path": "model.safetensors.index.json",
+          "minBytes": 1000
+        },
+        {
+          "path": "tokenizer_config.json",
+          "minBytes": 1000
+        },
+        {
+          "path": "vocab.json",
+          "minBytes": 100000
+        },
+        {
+          "path": "merges.txt",
+          "minBytes": 100000
+        },
+        {
+          "path": "preprocessor_config.json",
+          "minBytes": 100
+        }
       ],
-      "sha256": {},
+      "sha256": {
+        "config.json": "2e74a751548b8ad7d7526d29365ad8144c345d8b412b1152d25dc6698452712f",
+        "model-00001-of-00002.safetensors": "a4cd1f1a04d90b757dc7f7dd26254e69a013b19e80efe590a83c6a3bde8608d6",
+        "model-00002-of-00002.safetensors": "6e0b9d9e09e2e0238e7ef3cc8a484ab387e91b90f1900bedf88bc92d7929ccfc",
+        "model.safetensors.index.json": "f994739fe38e5210b9e3e8ce6c6307315e2ceac3cb630e7b7414d69dce520f60",
+        "tokenizer_config.json": "4942d005604266809309cabc9f4e9cb89ce855d59b14681fdc0e1cc62ea26c4c",
+        "vocab.json": "ca10d7e9fb3ed18575dd1e277a2579c16d108e32f27439684afa0e10b1440910",
+        "merges.txt": "8831e4f1a044471340f7c0a83d7bd71306a5b867e95fd870f74d0c5308a904d5",
+        "preprocessor_config.json": "45e120a4eda2c20c5d7f2ea9354e63536bf35e27aa573fb7cdf78017b378770d"
+      },
       "source": "https://modelscope.cn/models/Qwen/Qwen3-ASR-1.7B",
       "license": "Apache-2.0",
       "note": "默认识别源「本地 Qwen3-ASR · 精度优先」的主模型；缺文件时该识别源会直接失败"
@@ -36,13 +69,34 @@
       "path": "D:/AI/models/modelscope/Qwen/Qwen3-ForcedAligner-0___6B",
       "find": "Qwen3-ForcedAligner-0*",
       "files": [
-        { "path": "config.json", "minBytes": 1000 },
-        { "path": "model.safetensors", "minBytes": 1700000000 },
-        { "path": "tokenizer_config.json", "minBytes": 1000 },
-        { "path": "vocab.json", "minBytes": 100000 },
-        { "path": "merges.txt", "minBytes": 100000 }
+        {
+          "path": "config.json",
+          "minBytes": 1000
+        },
+        {
+          "path": "model.safetensors",
+          "minBytes": 1700000000
+        },
+        {
+          "path": "tokenizer_config.json",
+          "minBytes": 1000
+        },
+        {
+          "path": "vocab.json",
+          "minBytes": 100000
+        },
+        {
+          "path": "merges.txt",
+          "minBytes": 100000
+        }
       ],
-      "sha256": {},
+      "sha256": {
+        "config.json": "d616c65d46c4b90bdc651b0a0963ea932732241140f337f9bb6b0335a9c8ef09",
+        "model.safetensors": "47831d0e82f96b20e9034dba01a075ee06436654719f6a68289e49f1b65ce0e7",
+        "tokenizer_config.json": "3ab80063f8511deb9566e6ad438d17b7a6277fcffd52d92854112f19d36bd81c",
+        "vocab.json": "ca10d7e9fb3ed18575dd1e277a2579c16d108e32f27439684afa0e10b1440910",
+        "merges.txt": "8831e4f1a044471340f7c0a83d7bd71306a5b867e95fd870f74d0c5308a904d5"
+      },
       "source": "https://modelscope.cn/models/Qwen/Qwen3-ForcedAligner-0.6B",
       "license": "Apache-2.0",
       "note": "Qwen3-ASR 的字级时间戳靠它做强制对齐；缺了字幕能出但时间轴不准或报错"
@@ -55,13 +109,34 @@
       "path": "D:/AI/models/modelscope/models/iic/speech_seaco_paraformer_large_asr_nat-zh-cn-16k-common-vocab8404-pytorch",
       "find": "speech_seaco_paraformer_large*",
       "files": [
-        { "path": "model.pt", "minBytes": 900000000 },
-        { "path": "config.yaml", "minBytes": 100 },
-        { "path": "tokens.json", "minBytes": 1000 },
-        { "path": "am.mvn", "minBytes": 1000 },
-        { "path": "seg_dict", "minBytes": 1000 }
+        {
+          "path": "model.pt",
+          "minBytes": 900000000
+        },
+        {
+          "path": "config.yaml",
+          "minBytes": 100
+        },
+        {
+          "path": "tokens.json",
+          "minBytes": 1000
+        },
+        {
+          "path": "am.mvn",
+          "minBytes": 1000
+        },
+        {
+          "path": "seg_dict",
+          "minBytes": 1000
+        }
       ],
-      "sha256": {},
+      "sha256": {
+        "model.pt": "3d491689244ec5dfbf9170ef3827c358aa10f1f20e42a7c59e15e688647946d1",
+        "config.yaml": "6602efa95e4c7248e1d1030f7ff454a3c9af0f57c335ed87f35260cd7faec35d",
+        "tokens.json": "2b20c2b12572d682afff84ce1c8d560f67b8b32a4c1f21567411d141ed352127",
+        "am.mvn": "29b3c740a2c0cfc6b308126d31d7f265fa2be74f3bb095cd2f143ea970896ae5",
+        "seg_dict": "59a2ef803a3f1648ad03a2e1480db1c1ee0c0d7dc4ef4dbd16cea33944329022"
+      },
       "source": "https://modelscope.cn/models/iic/speech_seaco_paraformer_large_asr_nat-zh-cn-16k-common-vocab8404-pytorch",
       "license": "Apache-2.0",
       "note": "识别源「FunASR Paraformer」的主模型；同目录常有两份缓存（models/ 与 hub/models/），任一可用即可"
@@ -74,11 +149,24 @@
       "path": "D:/AI/models/modelscope/models/iic/speech_fsmn_vad_zh-cn-16k-common-pytorch",
       "find": "speech_fsmn_vad*",
       "files": [
-        { "path": "model.pt", "minBytes": 500000 },
-        { "path": "config.yaml", "minBytes": 100 },
-        { "path": "am.mvn", "minBytes": 1000 }
+        {
+          "path": "model.pt",
+          "minBytes": 500000
+        },
+        {
+          "path": "config.yaml",
+          "minBytes": 100
+        },
+        {
+          "path": "am.mvn",
+          "minBytes": 1000
+        }
       ],
-      "sha256": {},
+      "sha256": {
+        "model.pt": "b3be75be477f0780277f3bae0fe489f48718f585f3a6e45d7dd1fbb1a4255fc5",
+        "config.yaml": "486861ca26ddb79081663b6179cb204c6bfae71c52f04aafc48a9e9d8dde1e93",
+        "am.mvn": "6820fef9687708c4fc3fab2530179c8fcea6262daa25514380056cd8f6eb1754"
+      },
       "source": "https://modelscope.cn/models/iic/speech_fsmn_vad_zh-cn-16k-common-pytorch",
       "license": "Apache-2.0",
       "note": "FunASR 自动加载；缺了 Paraformer 无法按句切分"
@@ -91,11 +179,24 @@
       "path": "D:/AI/models/modelscope/models/iic/punc_ct-transformer_cn-en-common-vocab471067-large",
       "find": "punc_ct-transformer*",
       "files": [
-        { "path": "model.pt", "minBytes": 1000000000 },
-        { "path": "config.yaml", "minBytes": 100 },
-        { "path": "tokens.json", "minBytes": 1000000 }
+        {
+          "path": "model.pt",
+          "minBytes": 1000000000
+        },
+        {
+          "path": "config.yaml",
+          "minBytes": 100
+        },
+        {
+          "path": "tokens.json",
+          "minBytes": 1000000
+        }
       ],
-      "sha256": {},
+      "sha256": {
+        "model.pt": "7176cae922a872e130e6b88aef9a1153581711baf79c9124c7c95be383cd6f81",
+        "config.yaml": "c5ffb25cd063ed366cb26283908dca05a08ecfef8e90bef1d498ef9ffacd7552",
+        "tokens.json": "89951fe0669380ed33298ee048c4a2b0ebcaaf6ee8f332d85c281c41d0f38392"
+      },
       "source": "https://modelscope.cn/models/iic/punc_ct-transformer_cn-en-common-vocab471067-large",
       "license": "Apache-2.0",
       "note": "给 Paraformer 补标点；CT-Transformer 是纯文本模型，没有 am.mvn（别按 Paraformer 的文件清单套）"
@@ -108,9 +209,18 @@
       "path": "D:/AI/models/modelscope/models/iic/SenseVoiceSmall",
       "find": "SenseVoiceSmall*",
       "files": [
-        { "path": "model.pt", "minBytes": 100000000 },
-        { "path": "config.yaml", "minBytes": 100 },
-        { "path": "tokens.json", "minBytes": 1000 }
+        {
+          "path": "model.pt",
+          "minBytes": 100000000
+        },
+        {
+          "path": "config.yaml",
+          "minBytes": 100
+        },
+        {
+          "path": "tokens.json",
+          "minBytes": 1000
+        }
       ],
       "sha256": {},
       "source": "https://modelscope.cn/models/iic/SenseVoiceSmall",
@@ -125,9 +235,14 @@
       "path": "D:/AI/models/llm/Qwen/Qwen3-4B-GGUF",
       "find": "Qwen3-4B-GGUF",
       "files": [
-        { "path": "Qwen3-4B-Q4_K_M.gguf", "minBytes": 2300000000 }
+        {
+          "path": "Qwen3-4B-Q4_K_M.gguf",
+          "minBytes": 2300000000
+        }
       ],
-      "sha256": {},
+      "sha256": {
+        "Qwen3-4B-Q4_K_M.gguf": "7485fe6f11af29433bc51cab58009521f205840f5b4ae3a32fa7f92e8534fdf5"
+      },
       "source": "https://modelscope.cn/models/Qwen/Qwen3-4B-GGUF",
       "license": "Apache-2.0",
       "note": "只在「润色后端=本地模型」时需要；用云端润色（GLM / DeepSeek / 硅基流动）时不加载"

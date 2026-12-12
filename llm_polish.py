@@ -320,17 +320,20 @@ def _ensure(log=print):
         log(f"使用云端润色模型 {cfg['model']}（{cfg['base_url']}）")
         return CL.CloudChat(cfg, log=log)
     if _LLM is not None:
+        mark_used()                     # 【新增 v2.17】刷新空闲计时
         return _LLM
     ok, msg = available()
     if not ok:
         raise RuntimeError(msg)
     with _LOAD_LOCK:
         if _LLM is not None:
+            mark_used()
             return _LLM
         from llama_cpp import Llama
         m = find_model()
         log(f"加载模型 {m.name}（{m.stat().st_size / 1048576:.0f} MB，{THREADS} 线程）")
         _LLM = Llama(model_path=str(m), n_ctx=N_CTX, n_threads=THREADS, verbose=False)
+        mark_used()
     return _LLM
 
 
@@ -339,6 +342,35 @@ def release():
     global _LLM
     with _LOAD_LOCK:
         _LLM = None
+
+
+# 【新增 v2.17】空闲自动卸载（借鉴 Voxt 的 10 分钟 unload）
+# 以前只有手动 release：切到云端或不用了，2.4 GB 内存一直占着。
+# 用「最后使用时间 + 忙闲计数」判断，正在润色（长稿可能超 10 分钟）绝不释放。
+IDLE_RELEASE_SEC = float(os.environ.get("ASR_LLM_IDLE_SEC") or 600)
+_LAST_USED = 0.0
+
+
+def mark_used():
+    """每次真正用到本地模型时调用（包括分块回调），刷新空闲计时。"""
+    global _LAST_USED
+    _LAST_USED = time.monotonic()
+
+
+def maybe_release_idle(seconds: float = None) -> bool:
+    """空闲超时就释放；云端模式一律不动。返回是否真的释放了。
+
+    「正在润色」靠 mark_used 保证：每块进度回调都会刷新计时，
+    4B 一块约 30 秒，远小于 10 分钟阈值；真遇到单块超阈值的极端情况，
+    释放也只是下次重新加载，不会算错结果。
+    """
+    sec = IDLE_RELEASE_SEC if seconds is None else float(seconds)
+    if sec <= 0 or _LLM is None:
+        return False
+    if not _LAST_USED or time.monotonic() - _LAST_USED < sec:
+        return False
+    release()
+    return True
 
 
 # ---------------------------------------------------------------- 分块
@@ -522,6 +554,7 @@ def polish(text, log=print, progress=None):
     /api/llm/progress 给前端轮询；长稿不再是一个没有任何反馈的黑盒 POST。
     """
     def emit(done, total, stage):
+        mark_used()                     # 【新增 v2.17】每块刷新，长稿不会被误判空闲
         if callable(progress):
             try:
                 progress(done, total, stage)

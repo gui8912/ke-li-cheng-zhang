@@ -59,23 +59,36 @@ def main():
     ok("DEFAULTS 含 local_model", '"local_model": ""' in cl)
     ok("save_config 接受 local_model", '"local_model"' in cl.split("for k in (", 1)[1].split(")", 1)[0])
     cfg = CL.load_config()
-    ok("默认值为空（行为不变）", cfg.get("local_model") == "", cfg.get("local_model"))
+    # 断言字段存在且是字符串；「为空」是出厂默认，用户可能已经选过模型，
+    # 测试不能把自己的期望强加给真实配置。
+    ok("local_model 是字符串", isinstance(cfg.get("local_model"), str),
+       repr(cfg.get("local_model")))
 
-    def bad(v):
-        cur = CL.load_config()
-        try:
-            CL.save_config({**cur, "local_model": v})
-            return False
-        except ValueError:
-            return True
-        finally:
-            CL.save_config(cur)
+    # 【修复 v2.17】校验用例改在临时配置文件里跑：
+    # 原来直接改 config/cloud_llm.json，测试中断或 finally 取到被污染的值时
+    # 会把真实配置写成「本地模型」，导致下一次测试误报「默认值为空」。
+    import tempfile
+    _td = Path(tempfile.mkdtemp(prefix="klcz_cfg_"))
+    _old_cfg = CL.CONFIG
+    try:
+        CL.CONFIG = _td / "cloud_llm.json"
 
-    ok("拒绝绝对路径", bad("/tmp/x.gguf"))
-    ok("拒绝盘符路径", bad("D:/x.gguf"))
-    ok("拒绝 .. 穿越", bad("../x.gguf"))
-    ok("拒绝非 gguf", bad("a/b.bin"))
-    ok("接受正常相对路径", not bad("SayIt-Polish/SayIt-Polish-v2.2-4B-Q4_K_M.gguf"))
+        def bad(v):
+            cur = CL.load_config()
+            try:
+                CL.save_config({**cur, "local_model": v})
+                return False
+            except ValueError:
+                return True
+
+        ok("拒绝绝对路径", bad("/tmp/x.gguf"))
+        ok("拒绝盘符路径", bad("D:/x.gguf"))
+        ok("拒绝 .. 穿越", bad("../x.gguf"))
+        ok("拒绝非 gguf", bad("a/b.bin"))
+        ok("接受正常相对路径", not bad("SayIt-Polish/SayIt-Polish-v2.2-4B-Q4_K_M.gguf"))
+    finally:
+        CL.CONFIG = _old_cfg
+        shutil.rmtree(_td, ignore_errors=True)
 
     # ─────────────────── 选模型 ───────────────────
     print("\n[选择] find_model 优先用户选择、缺失回落")

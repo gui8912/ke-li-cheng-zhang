@@ -2008,7 +2008,7 @@ def api_health():
     这里不会被 CPU 任务阻塞。
     """
     running = [t for t in TASKS.values() if t.get("status") == "running"]
-    return {"ok": True, "version": "2.16",      # 【修改 v2.16】本地润色模型可选（SayIt-Polish 4B）
+    return {"ok": True, "version": "2.17",      # 【修改 v2.17】改口规则 / 热词回声 / 空闲卸载 / 模型哈希
             # 【新增 v2.12-p9】前端据此确认服务端是否已支持编辑态落盘。
             # 静态页会先于服务重启更新，没有这个标记时前端退回只写导出稿。
             "edit_state": True,
@@ -2777,8 +2777,24 @@ def _keep_awake_loop():
 
 # 【新增 v2.3】文件夹监控线程放在所有函数定义之后启动，避免引用尚未定义的名字。
 # 队列线程本身仍由上方 _load_jobs() 之后启动（它依赖的函数都在前面）。
+def _llm_idle_loop():
+    """【新增 v2.17】本地润色模型空闲卸载（借鉴 Voxt 的 10 分钟 unload）。
+
+    只释放本地 llama.cpp 实例；云端没有常驻内存，调用是空转。
+    阈值可用 ASR_LLM_IDLE_SEC 调整，0 表示不自动释放。
+    """
+    while True:
+        try:
+            time.sleep(60)
+            if LP.maybe_release_idle():
+                print("[llm] 空闲超时，已释放本地润色模型", flush=True)
+        except Exception as exc:      # 后台线程不能因为一次异常就死掉
+            print(f"[llm] 空闲检查失败：{exc}", flush=True)
+
+
 threading.Thread(target=_watch_loop, daemon=True, name="asr-watch").start()
 threading.Thread(target=_keep_awake_loop, daemon=True, name="asr-awake").start()
+threading.Thread(target=_llm_idle_loop, daemon=True, name="llm-idle").start()
 
 # ---------------------------------------------------------------- 启动
 def _start(port: int) -> None:
