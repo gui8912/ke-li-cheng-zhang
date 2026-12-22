@@ -3,6 +3,23 @@
 **默认纯本地**（音视频不出本机）；自 1.3 起可选云端识别源，内容不涉密时可用。
 适配药品、医疗器械监督管理专业术语。自 1.7 起可选**本地 LLM 润色讲稿**（模型也在本机）。
 
+## 2.19 模型下载：Range 续传 + hf-mirror 镜像（2026-12-23）
+
+调研 SphDownloader「本地转文字」后落地的 A 级两项（思路借鉴，未复制其代码）：
+
+| 改动 | 说明 |
+|---|---|
+| 【新增】HTTP Range 断点续传 | `model_packs.download_file()` 发现 `.part` 已有字节就发 `Range: bytes=<已有>-`，206 追加、200（无 Content-Range）从头写；断流/网络错**保留** `.part` 下次接着下，只有 SHA 不符或体积过小才删 |
+| 【修复】200 + Content-Range | 实测 modelscope 对 Range 请求回的是 **HTTP 200 + `Content-Range` + 分片内容**（不是 206）；只看状态码会把分片当全量写坏，改为以 `Content-Range` 为准 |
+| 【新增】416 处理 | `.part` 已不小于远端：先校验，合格直接采用；不合格清掉重下（至少留一次重试） |
+| 【新增】hf-mirror 镜像 | `mirrors` 顺序：modelscope → **hf-mirror.com** → huggingface；`Qwen3-ASR-1.7B / ForcedAligner-0.6B / Qwen3-4B-GGUF` 三个条目配了 `hfRepo`，其余条目跳过 HF（`iic/...` 仓库名不通用）；source 是 HF 时自动推导仓库名 |
+| 【新增】失败分级 | 4xx（除 408/429）立即换源不重试；网络错重试 1 次且续传不丢进度 |
+
+**验收**：`test_v218.py` 51/51（新增 206 续传、200 忽略 Range 重写、416 清掉重下、
+part 已完整直接采用、200+Content-Range、hf-mirror 顺序等 9 项）；
+用 modelscope 真实文件（`Qwen3-ASR-1.7B/config.json` 6194 B）预置半截 `.part` 实测续传：
+`resumed=True`、与完整下载逐字节一致、无 `.part` 残留。未改任何领域用语策略与字幕轨。
+
 ## 2.18 模型包镜像回退 / 模型对比产品化（2026-12-13）
 
 按调研余下的第 1 组低风险项落地：两个项目都指向同一需求——say-it 的

@@ -51,20 +51,45 @@ def skip(name, why):
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
-    def do_GET(self):
-        if self.path.startswith("/good/"):
-            body = GOOD
-            code = 200
-        elif self.path.startswith("/wrong/"):
-            body = b"wrong content " * 20     # 体积够，专门用来触发哈希不符
-            code = 200
-        else:
-            body = b"not found"
-            code = 404
+    def _send(self, code, body, ranges=False, weird200=False):
+        rng = self.headers.get("Range")
+        if ranges and rng and rng.startswith("bytes="):
+            try:
+                start = int(rng.split("=", 1)[1].split("-", 1)[0])
+            except ValueError:
+                start = 0
+            if start >= len(body):
+                self.send_response(416)
+                self.send_header("Content-Range", f"bytes */{len(body)}")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            chunk = body[start:]
+            self.send_response(200 if weird200 else 206)
+            self.send_header("Content-Range", f"bytes {start}-{len(body) - 1}/{len(body)}")
+            self.send_header("Content-Length", str(len(chunk)))
+            self.end_headers()
+            self.wfile.write(chunk)
+            return
         self.send_response(code)
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
+
+    def do_GET(self):
+        if self.path.startswith("/good/"):
+            self._send(200, GOOD)
+        elif self.path.startswith("/wrong/"):
+            self._send(200, b"wrong content " * 20)   # 体积够，专门用来触发哈希不符
+        elif self.path.startswith("/ranged/"):
+            self._send(200, GOOD, ranges=True)        # 支持 Range（206 / 416）
+        elif self.path.startswith("/norange/"):
+            self._send(200, GOOD, ranges=False)       # 忽略 Range，永远回 200 全量
+        elif self.path.startswith("/weird/"):
+            # modelscope 的真实行为：200 状态 + Content-Range + 分片内容
+            self._send(200, GOOD, ranges=True, weird200=True)
+        else:
+            self._send(404, b"not found")
 
     def log_message(self, *a):
         pass
@@ -119,7 +144,13 @@ def _run(port, tmp):
     m1 = MP.mirrors_for(item, "a.gguf", cat)
     ok("无 hfRepo 时跳过 HF", len(m1) == 1 and "modelscope.cn" in m1[0], m1)
     m2 = MP.mirrors_for({**item, "hfRepo": "Qwen/Qwen3-4B-GGUF"}, "a.gguf", cat)
-    ok("有 hfRepo 时 HF 兜底", len(m2) == 2 and "huggingface.co" in m2[1], m2)
+    ok("有 hfRepo 时 HF 镜像 2 个（hf-mirror 在前）",
+       len(m2) == 3 and "hf-mirror.com" in m2[1] and "huggingface.co" in m2[2], m2)
+    ok("hf-mirror 排在 huggingface 前", m2.index(next(u for u in m2 if "hf-mirror" in u))
+       < m2.index(next(u for u in m2 if "huggingface.co" in u)), m2)
+    hf_src = {"source": "https://huggingface.co/Qwen/Qwen3-4B-GGUF"}
+    ok("source 是 HF 时自动推导仓库名",
+       MP._hf_repo_of(hf_src) == "Qwen/Qwen3-4B-GGUF", MP._hf_repo_of(hf_src))
     m3 = MP.mirrors_for(item, "a.gguf", {"mirrors": ["http://x/{repo}/{file}"]})
     ok("item.mirrors 可覆盖", m3 == ["http://x/Qwen/Qwen3-4B-GGUF/a.gguf"], m3)
     ok("目标越界被拒", not MP._safe_dest(Path("C:/Windows/x"), cat["modelRoots"]))
@@ -164,6 +195,47 @@ def _run(port, tmp):
 
     u = MP.check_update(test_cat, timeout=2)
     ok("远端不可达只报告不抛", u["reachable"] is False and "跳过" in u["message"], u)
+
+    print("\n-- Range 断点续传 --")
+    sha_ok = hashlib.sha256(GOOD).hexdigest()
+    d1 = tmp / "range1" / "f.bin"
+    d1.parent.mkdir(parents=True)
+    (d1.with_name("f.bin.part")).write_bytes(GOOD[:len(GOOD) // 2])
+    r1 = MP.download_file(f"http://127.0.0.1:{port}/ranged/f.bin", d1,
+                          expect_sha=sha_ok, min_bytes=100)
+    ok("206 续传拼成完整文件", r1["ok"] and d1.read_bytes() == GOOD, r1)
+    ok("结果标记 resumed", r1.get("resumed") is True, r1)
+    ok("续传成功后无 .part", not d1.with_name("f.bin.part").exists())
+
+    d2 = tmp / "range2" / "f.bin"
+    d2.parent.mkdir(parents=True)
+    (d2.with_name("f.bin.part")).write_bytes(b"X" * 500)
+    r2 = MP.download_file(f"http://127.0.0.1:{port}/norange/f.bin", d2,
+                          expect_sha=sha_ok, min_bytes=100)
+    ok("200 忽略 Range 时从头重写", r2["ok"] and d2.read_bytes() == GOOD
+       and r2.get("resumed") is False, r2)
+
+    d3 = tmp / "range3" / "f.bin"
+    d3.parent.mkdir(parents=True)
+    (d3.with_name("f.bin.part")).write_bytes(GOOD + b"tail-tail-tail")
+    r3 = MP.download_file(f"http://127.0.0.1:{port}/ranged/f.bin", d3,
+                          expect_sha=sha_ok, min_bytes=100)
+    ok("416 后清掉重下成功", r3["ok"] and d3.read_bytes() == GOOD, r3)
+
+    d4 = tmp / "range4" / "f.bin"
+    d4.parent.mkdir(parents=True)
+    (d4.with_name("f.bin.part")).write_bytes(GOOD)
+    r4 = MP.download_file(f"http://127.0.0.1:{port}/ranged/f.bin", d4,
+                          expect_sha=sha_ok, min_bytes=100)
+    ok("part 已完整时直接采用", r4["ok"] and d4.read_bytes() == GOOD and r4.get("resumed"), r4)
+
+    d5 = tmp / "range5" / "f.bin"
+    d5.parent.mkdir(parents=True)
+    (d5.with_name("f.bin.part")).write_bytes(GOOD[:len(GOOD) // 2])
+    r5 = MP.download_file(f"http://127.0.0.1:{port}/weird/f.bin", d5,
+                          expect_sha=sha_ok, min_bytes=100)
+    ok("200+Content-Range（modelscope 行为）也能续传",
+       r5["ok"] and d5.read_bytes() == GOOD, r5)
 
     print("\n-- 模型对比（注入实例，不碰配置）--")
     hits, detail = MC.filler_hits("我们然后嗯啊呃")

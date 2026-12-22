@@ -5,6 +5,7 @@
   "catalogUrl": "https://raw.githubusercontent.com/gui8912/ke-li-cheng-zhang/main/assets/model-catalog.json",
   "mirrors": [
     "https://modelscope.cn/models/{repo}/resolve/master/{file}",
+    "https://hf-mirror.com/{repo}/resolve/main/{file}",
     "https://huggingface.co/{repo}/resolve/main/{file}"
   ],
   "modelRoots": [
@@ -16,6 +17,7 @@
       "kind": "asr",
       "title": "Qwen3-ASR-1.7B",
       "required": true,
+      "hfRepo": "Qwen/Qwen3-ASR-1.7B",
       "path": "D:/AI/models/modelscope/Qwen/Qwen3-ASR-1___7B",
       "find": "Qwen3-ASR-1*",
       "files": [
@@ -71,6 +73,7 @@
       "kind": "asr-aux",
       "title": "Qwen3-ForcedAligner-0.6B",
       "required": true,
+      "hfRepo": "Qwen/Qwen3-ForcedAligner-0.6B",
       "path": "D:/AI/models/modelscope/Qwen/Qwen3-ForcedAligner-0___6B",
       "find": "Qwen3-ForcedAligner-0*",
       "files": [
@@ -237,6 +240,7 @@
       "kind": "llm",
       "title": "Qwen3-4B-GGUF（本地润色）",
       "required": false,
+      "hfRepo": "Qwen/Qwen3-4B-GGUF",
       "path": "D:/AI/models/llm/Qwen/Qwen3-4B-GGUF",
       "find": "Qwen3-4B-GGUF",
       "files": [

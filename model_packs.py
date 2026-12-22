@@ -20,9 +20,12 @@ Voxt 的「模型按需下载 + SHA-256 + 镜像回退」，按本项目现状�
 
 import argparse
 import hashlib
+import http.client
 import json
 import os
+import re
 import time
+import urllib.error
 import urllib.request
 from pathlib import Path
 from urllib.parse import quote, urlparse
@@ -30,8 +33,11 @@ from urllib.parse import quote, urlparse
 BASE = Path(__file__).resolve().parent
 CATALOG = BASE / "assets" / "model-catalog.json"
 CHUNK = 8 * 1024 * 1024
+# 【新增 v2.19】镜像顺序：modelscope（国内）→ hf-mirror（国内）→ huggingface。
+# hf-mirror 只对登记了 hfRepo 的条目生效，与 modelscope 的 `iic/...` 仓库名无关。
 DEFAULT_MIRRORS = (
     "https://modelscope.cn/models/{repo}/resolve/master/{file}",
+    "https://hf-mirror.com/{repo}/resolve/main/{file}",
     "https://huggingface.co/{repo}/resolve/main/{file}",
 )
 # 国内镜像直连；HF 走环境代理（若配置了的话），代理不通就换下一个镜像。
@@ -62,20 +68,34 @@ def repo_of(item) -> str:
     return ""
 
 
+def _hf_repo_of(item) -> str:
+    """【新增 v2.19】HF 仓库名：`hfRepo` 优先；source 指向 huggingface 时也能推导。"""
+    r = str(item.get("hfRepo") or "").strip("/")
+    if r:
+        return r
+    src = urlparse(str(item.get("source") or ""))
+    if "huggingface" in (src.netloc or "").lower():
+        parts = src.path.strip("/").split("/")
+        if len(parts) >= 2:
+            return "/".join(parts[:2])
+    return ""
+
+
 def mirrors_for(item, fname, cat=None) -> list:
     """有序镜像 URL：国内优先，失败自动换下一个。
 
     HF 的仓库名与 modelscope 的 `iic/...` 不通用，所以只有登记了
-    `hfRepo` 的条目才加 HF 镜像；item.mirrors 可整体覆盖模板。
+    `hfRepo`（或 source 是 huggingface 模型页）的条目才加 HF 镜像
+    （hf-mirror 在前、huggingface 兜底）；item.mirrors 可整体覆盖模板。
     """
     cat = cat or load_catalog()
     templates = item.get("mirrors") or cat.get("mirrors") or list(DEFAULT_MIRRORS)
     ms_repo = repo_of(item)
-    hf_repo = str(item.get("hfRepo") or "")
+    hf_repo = _hf_repo_of(item)
     f = quote(str(fname), safe="/")
     out = []
     for tpl in templates:
-        is_hf = "huggingface.co" in str(tpl)
+        is_hf = ("huggingface.co" in str(tpl)) or ("hf-mirror.com" in str(tpl))
         repo = hf_repo if is_hf else ms_repo
         if not repo:
             continue
@@ -189,49 +209,151 @@ def _opener(proxy: str = ""):
     return urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
+def _unlink_quiet(p: Path):
+    try:
+        p.unlink()
+    except OSError:
+        pass
+
+
+class _BadSource(Exception):
+    """这个地址不可用（如远端大小明显不对），应直接换下一个镜像，不重试。"""
+
+
+class _Interrupted(Exception):
+    """读一半断了；保留 .part，下次用 Range 续传。"""
+
+
+def _verify_part(part: Path, expect_sha="", min_bytes=0):
+    """已有的 .part 是否已是一份合格文件。返回 (ok, why)。"""
+    if not part.is_file():
+        return False, "没有 .part"
+    n = part.stat().st_size
+    if min_bytes and n < int(min_bytes):
+        return False, f"体积 {n} B 小于下限 {min_bytes} B"
+    if expect_sha:
+        got = sha256(part)
+        if got.lower() != str(expect_sha).lower():
+            return False, f"SHA-256 不符：期望 {str(expect_sha)[:12]}…，实际 {got[:12]}…"
+    return True, ""
+
+
 def download_file(url, dest: Path, expect_sha="", min_bytes=0,
-                  timeout=60, progress=None) -> dict:
-    """流式下载到 .part，逐块算 SHA-256；校验通过才原子替换。"""
+                  timeout=60, progress=None, retries=1) -> dict:
+    """流式下载到 .part，**支持 HTTP Range 断点续传**，校验通过才原子替换。
+
+    【新增 v2.19】借鉴 SphDownloader 的续传做法：
+    - `.part` 已有字节时发 `Range: bytes=<已有>-`：206 追加、200 从头写；
+    - 416（本地已有不小于远端）→ 已合格就直接采用，否则清掉重下；
+    - 断流/网络错**保留** `.part` 以便续传；SHA 不符或体积过小才删（数据已坏）；
+    - 4xx（除 408/429）直接换源不重试；网络错误最多重试 retries 次。
+    """
     dest = Path(dest)
     part = dest.with_name(dest.name + ".part")
-    proxy = ENV_PROXY if "huggingface.co" in url else ""
-    h = hashlib.sha256()
-    n = 0
+    proxy = ENV_PROXY if "huggingface.co" in urlparse(url).netloc.lower() else ""
     t0 = time.time()
-    try:
-        # 【修复 v2.18】目录要在使用 .part 之前建好：清单登记了但本机没这个
-        # 模型目录时，「按需下载」正是主场景，晚一步会直接 FileNotFoundError。
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        req = urllib.request.Request(url, headers={"User-Agent": "klcz-model-packs"})
-        with _opener(proxy).open(req, timeout=timeout) as r, open(part, "wb") as fh:
-            while True:
-                blk = r.read(CHUNK // 8)
-                if not blk:
-                    break
-                fh.write(blk)
-                h.update(blk)
-                n += len(blk)
-                if callable(progress):
-                    try:
-                        progress(n)
-                    except Exception:
-                        pass
-        got = h.hexdigest()
-        if expect_sha and got.lower() != str(expect_sha).lower():
-            raise ValueError(f"SHA-256 不符：期望 {str(expect_sha)[:12]}…，实际 {got[:12]}…")
-        if min_bytes and n < int(min_bytes):
-            raise ValueError(f"体积 {n} B 小于下限 {min_bytes} B（可能是错误页）")
-        os.replace(str(part), str(dest))
-        return {"ok": True, "bytes": n, "sha256": got,
-                "elapsed": round(time.time() - t0, 1), "url": url}
-    except Exception as exc:
+    retries = max(1, int(retries))       # 至少留一次机会：416 清掉后要能重下
+    n = 0
+    last_err = ""
+    for attempt in range(retries + 1):
+        have = part.stat().st_size if part.is_file() else 0
+        headers = {"User-Agent": "klcz-model-packs"}
+        if have > 0:
+            headers["Range"] = f"bytes={have}-"
+        req = urllib.request.Request(url, headers=headers)
         try:
-            if part.exists():
-                part.unlink()
-        except OSError:
-            pass
-        return {"ok": False, "bytes": n, "url": url,
-                "error": f"{exc.__class__.__name__}: {exc}"}
+            # 【修复 v2.18】目录要在使用 .part 之前建好：清单登记了但本机没这个
+            # 模型目录时，「按需下载」正是主场景，晚一步会直接 FileNotFoundError。
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            with _opener(proxy).open(req, timeout=timeout) as r:
+                # 【修复 v2.19】不能只看 206：实测 modelscope 对 Range 请求回的是
+                # HTTP 200 + Content-Range（+ 分片内容，Content-Length 只是分片长）。
+                # 只认状态码会把分片当全量写，所以以 Content-Range 为准。
+                total = None
+                cr = r.headers.get("Content-Range")
+                if cr:
+                    m = re.match(r"bytes\s+(\d+)-(\d+)/(\d+|\*)", cr)
+                    if not m or int(m.group(1)) != have:
+                        # 服务端给的起点和本地不一致：不能拼，清掉重来
+                        _unlink_quiet(part)
+                        return {"ok": False, "bytes": 0, "url": url,
+                                "error": f"续传起点不一致（本地 {have} B）"}
+                    if m.group(3) != "*":
+                        total = int(m.group(3))
+                    mode = "ab"
+                else:
+                    have = 0                 # 200 无 Content-Range：不支持 Range，从头写
+                    mode = "wb"
+                    cl = r.headers.get("Content-Length")
+                    if cl and cl.isdigit() and not r.headers.get("Content-Encoding"):
+                        total = int(cl)
+                if total is not None and min_bytes and total < int(min_bytes):
+                    raise _BadSource(f"远端大小 {total} B 小于下限 {min_bytes} B（可能是错误页）")
+                h = hashlib.sha256()
+                if have > 0:
+                    with open(part, "rb") as fh:
+                        for blk in iter(lambda: fh.read(CHUNK), b""):
+                            h.update(blk)
+                n = have
+                with open(part, mode) as fh:
+                    while True:
+                        blk = r.read(CHUNK // 8)
+                        if not blk:
+                            break
+                        fh.write(blk)
+                        h.update(blk)
+                        n += len(blk)
+                        if callable(progress):
+                            try:
+                                progress(n)
+                            except Exception:
+                                pass
+            got = h.hexdigest()
+            if total is not None and n != total:
+                raise _Interrupted(f"下载中断（{n}/{total} B），续传时会接着下")
+            if expect_sha and got.lower() != str(expect_sha).lower():
+                _unlink_quiet(part)
+                return {"ok": False, "bytes": n, "url": url,
+                        "error": f"SHA-256 不符：期望 {str(expect_sha)[:12]}…，实际 {got[:12]}…"}
+            if min_bytes and n < int(min_bytes):
+                _unlink_quiet(part)
+                return {"ok": False, "bytes": n, "url": url,
+                        "error": f"体积 {n} B 小于下限 {min_bytes} B（可能是错误页）"}
+            os.replace(str(part), str(dest))
+            return {"ok": True, "bytes": n, "sha256": got,
+                    "elapsed": round(time.time() - t0, 1), "url": url,
+                    "resumed": have > 0, "attempts": attempt + 1}
+        except urllib.error.HTTPError as he:
+            try:
+                he.close()
+            except Exception:
+                pass
+            if he.code == 416 and part.is_file():
+                size = part.stat().st_size
+                ok, why = _verify_part(part, expect_sha, min_bytes)
+                if ok:
+                    os.replace(str(part), str(dest))
+                    return {"ok": True, "bytes": size, "sha256": sha256(dest),
+                            "elapsed": round(time.time() - t0, 1), "url": url,
+                            "resumed": True, "attempts": attempt + 1}
+                _unlink_quiet(part)      # 已下完但不合格：清掉，下一轮从头下
+                last_err = f"HTTP 416：{why}"
+            else:
+                last_err = f"HTTP {he.code}"
+                if 400 <= he.code < 500 and he.code not in (408, 429):
+                    return {"ok": False, "bytes": n, "url": url,
+                            "error": f"HTTPError: HTTP Error {he.code}"}
+        except _BadSource as exc:
+            return {"ok": False, "bytes": n, "url": url, "error": str(exc)}
+        except _Interrupted as exc:
+            last_err = str(exc)
+        except http.client.IncompleteRead as exc:
+            last_err = f"连接中断：{exc}"
+        except Exception as exc:
+            last_err = f"{exc.__class__.__name__}: {exc}"
+        if attempt < retries:
+            time.sleep(0.3)
+    return {"ok": False, "bytes": n, "url": url, "error": last_err or "下载失败"}
 
 
 def repair(ids=None, cat=None, dry_run=False, progress=None, inspect_first=True) -> dict:

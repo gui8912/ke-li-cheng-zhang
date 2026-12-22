@@ -416,6 +416,15 @@
 - 本机当前可选模型缺失的是 SenseVoiceSmall（最快档，非必需），
   点「修复缺失文件」可从国内镜像补齐 3 个文件。
 
+【2.19 新增用法（2026-12-23）】
+- 模型下载支持断点续传：.part 里已有的字节会被「接着下」（HTTP Range），
+  断了再点「修复缺失文件」不用从头来；断流保留 .part，哈希/体积不符才重下。
+- 镜像顺序：modelscope → hf-mirror.com → huggingface。
+  Qwen3-ASR-1.7B、ForcedAligner-0.6B、Qwen3-4B-GGUF 已配 hfRepo（三镜像）；
+  FunASR 的 iic/ 条目仓库名对不上 HF，仍只走 modelscope。
+- 修复 416 与「200 带 Content-Range」的处理（实测 modelscope 对 Range 回 200+分片）。
+- 命令与界面入口不变：python model_packs.py repair / 设置弹窗「修复缺失文件」。
+
 【根治或备份建议】
 - 备份：代码目录可直接整目录拷贝；大文件在 D:\temp\课理成章\
   （media 1.4G、out 1G），用界面「备份与迁移」导出词表与配置即可，不必搬音视频。
