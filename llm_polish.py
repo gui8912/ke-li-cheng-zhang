@@ -24,6 +24,8 @@ import threading
 import time
 from pathlib import Path
 
+import device_auto as DA          # 【新增 v2.20】有显卡优先显卡 / 异常自动回退 CPU
+
 BASE = Path(__file__).resolve().parent
 TERMS = BASE / "terms"
 
@@ -310,6 +312,38 @@ def available():
     return True, f"{m.name} · {m.stat().st_size / 1048576:.0f} MB"
 
 
+def _build_llama(path, log=print):
+    """【新增 v2.20】按算力自适应构造本地 llama.cpp 实例；显卡异常自动回退 CPU。
+
+    【修改 v2.20】先 resolve_llm（探测 / 锁定 Vulkan 独显）再 import llama_cpp；
+    GPU 阶段写哨兵，加载失败按异常类型清哨兵，成功后保留哨兵待推理成功清除。
+    """
+    dev = DA.resolve_llm(log)
+    gpu = dev["n_gpu_layers"] != 0
+    from llama_cpp import Llama
+    log(f"加载模型 {Path(path).name}（{Path(path).stat().st_size / 1048576:.0f} MB，"
+        f"{THREADS} 线程，{'GPU 卸载' if gpu else 'CPU'}）")
+    if gpu:
+        DA.mark_inflight("llm", f"load {Path(path).name}")
+    try:
+        llm = Llama(model_path=str(path), n_ctx=N_CTX, n_threads=THREADS,
+                    n_gpu_layers=dev["n_gpu_layers"], verbose=False)
+    except Exception as exc:
+        if gpu and DA.is_device_error(exc):
+            DA.disable("llm", exc, log)
+            DA.clear_inflight("llm")
+            log("显卡加载失败，已自动切回 CPU 加载本地润色模型")
+            llm = Llama(model_path=str(path), n_ctx=N_CTX, n_threads=THREADS,
+                        n_gpu_layers=0, verbose=False)
+            gpu = False
+        else:
+            if gpu:
+                DA.clear_inflight("llm")
+            raise
+    llm._klcz_gpu_offload = gpu
+    return llm
+
+
 def _ensure(log=print):
     """懒加载：第一次真正润色时才占内存，避免服务一启动就吃掉 2.4GB。"""
     global _LLM
@@ -329,19 +363,30 @@ def _ensure(log=print):
         if _LLM is not None:
             mark_used()
             return _LLM
-        from llama_cpp import Llama
         m = find_model()
-        log(f"加载模型 {m.name}（{m.stat().st_size / 1048576:.0f} MB，{THREADS} 线程）")
-        _LLM = Llama(model_path=str(m), n_ctx=N_CTX, n_threads=THREADS, verbose=False)
+        _LLM = _build_llama(m, log)
         mark_used()
     return _LLM
 
 
 def release():
-    """释放模型内存（改配置或长时间不用时可调）。"""
+    """释放模型内存（改配置或长时间不用时可调）。
+
+    【修改 v2.20】先摘引用再关旧实例（显式 close 让显卡/内存尽快归还），
+    GPU 实例正常释放时清掉哨兵——这不是崩溃。
+    """
     global _LLM
     with _LOAD_LOCK:
-        _LLM = None
+        old, _LLM = _LLM, None
+    if old is not None:
+        if getattr(old, "_klcz_gpu_offload", False):
+            DA.clear_inflight("llm")
+        try:
+            close = getattr(old, "close", None)
+            if callable(close):
+                close()
+        except Exception:
+            pass
 
 
 def load_local(rel_path, log=print):
@@ -358,10 +403,8 @@ def load_local(rel_path, log=print):
     p = MODEL_DIR / rel
     if not p.is_file():
         raise ValueError(f"找不到模型文件：{rel}")
-    from llama_cpp import Llama
-    log(f"加载模型 {p.name}（{p.stat().st_size / 1048576:.0f} MB，"
-        f"{THREADS} 线程，仅本次对比）")
-    return Llama(model_path=str(p), n_ctx=N_CTX, n_threads=THREADS, verbose=False)
+    log("仅本次对比，不写 _LLM 缓存")
+    return _build_llama(p, log)
 
 
 # 【新增 v2.17】空闲自动卸载（借鉴 Voxt 的 10 分钟 unload）
@@ -492,6 +535,10 @@ def _polish_chunk(llm, text):
             f"输出复述了提示词规则（剔除 {dropped} 行后仅剩 {len(cleaned)} 字）")
     if not out:
         raise RuntimeError("模型没有返回内容")
+    # 【新增 v2.20】GPU 推理成功：清哨兵并把连续失败计数归零
+    if getattr(llm, "_klcz_gpu_offload", False):
+        DA.clear_inflight("llm")
+        DA.note_success("llm")
     return out
 
 
@@ -591,6 +638,9 @@ def polish(text, log=print, progress=None, llm=None, model_label=None):
         # 现在这里只是防滥用 / 防内存失控的总量上限。
         raise ValueError(f"文本 {len(text)} 字，超过硬上限 {MAX_INPUT} 字，"
                          f"可用 ASR_LLM_MAX_CHARS 调整")
+    # 【新增 v2.20】记录是否注入实例：模型对比传进来的实例失败时不替换成
+    # 全局 _ensure()，否则对比会悄悄变成默认模型，破坏「注入实例不碰全局」约定。
+    injected = llm is not None
     llm = llm if llm is not None else _ensure(log)
     # 【新增 v2.7】云端用大块（3000 字），本地小模型仍用 700 字。
     is_cloud = hasattr(llm, "estimate")
@@ -618,6 +668,19 @@ def polish(text, log=print, progress=None, llm=None, model_label=None):
             except EchoOutput as exc:
                 log(f"第 {i} 块复述提示词（{exc}），保留原文")
                 part = ""
+            except Exception as exc:
+                # 【新增 v2.20】润色中途显卡掉线/显存不足：自动切 CPU 重载，
+                # 只重跑这一块，前面已完成的块不丢。
+                # 注入实例（模型对比）不在此回退，异常交给调用方标失败，避免换掉实例。
+                if (not injected and getattr(llm, "_klcz_gpu_offload", False)
+                        and DA.is_device_error(exc)):
+                    DA.disable("llm", exc, log)
+                    log("润色时显卡异常，已自动切回 CPU 并重跑当前块")
+                    release()            # 里面会清哨兵并 close 旧 GPU 实例
+                    llm = _ensure(log)
+                    part = _polish_with_split(llm, ck)
+                else:
+                    raise
             okk, why = _sanity(ck, part)
             if not okk:
                 if i == 1:

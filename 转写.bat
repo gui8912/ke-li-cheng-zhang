@@ -1,7 +1,8 @@
 @echo off
 setlocal
 
-set "PY=C:\Users\guiker\.workbuddy\binaries\python\envs\default\Scripts\python.exe"
+set "PY=D:\AI\venvs\klcz-gpu\Scripts\python.exe"
+if not exist "%PY%" set "PY=C:\Users\guiker\.workbuddy\binaries\python\envs\default\Scripts\python.exe"
 set "HERE=%~dp0"
 
 if exist "%PY%" goto :pyok

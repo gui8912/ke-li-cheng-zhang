@@ -92,6 +92,7 @@ import edit_state as ES        # noqa: E402  【新增 v2.12-p9】校对中的�
 import live_state as LS        # noqa: E402  【新增 v2.12-p10】逐片实时预览缓冲
 import slice_cache as SC       # noqa: E402  【新增 v2.14】识别分片缓存 / 断点续传
 import ocr_terms as OT         # noqa: E402  【新增 v2.14】课件画面 OCR 挖专名
+import device_auto as DA       # noqa: E402  【新增 v2.20】算力自适应 / 显卡异常回退
 
 REV = OUT / "rev"
 
@@ -641,6 +642,8 @@ def _worker(task_id: str):
     try:
         r = T.run_pipeline(src, task.get("model") or "qwen3-asr",
                            task.get("clean", True), outdir=OUT,
+                           # 【新增 v2.20】设备自适应；显卡异常由 transcribe 内部回退 CPU
+                           device=task.get("device") or "auto",
                            language=task.get("language") or "Chinese", log=log,
                            # 【新增 v1.3】识别源与双轨开关；未指定时走本地，零回归
                            provider_key=task.get("provider"),
@@ -1020,6 +1023,7 @@ DEFAULT_TASK_OPTS = {
     "model": "qwen3-asr", "clean": True, "language": "Chinese",
     "provider": "", "use_script_track": False,
     "itn": True, "termfix": True, "termfix_auto": True,
+    "device": "auto",          # 【新增 v2.20】有显卡优先显卡，异常自动回退 CPU
 }
 
 
@@ -2008,7 +2012,7 @@ def api_health():
     这里不会被 CPU 任务阻塞。
     """
     running = [t for t in TASKS.values() if t.get("status") == "running"]
-    return {"ok": True, "version": "2.19",      # 【修改 v2.19】Range 断点续传 / hf-mirror 镜像顺序
+    return {"ok": True, "version": "2.20",      # 【修改 v2.20】算力自适应 / 显卡异常自动回退 CPU
             # 【新增 v2.12-p9】前端据此确认服务端是否已支持编辑态落盘。
             # 静态页会先于服务重启更新，没有这个标记时前端退回只写导出稿。
             "edit_state": True,
@@ -2016,6 +2020,8 @@ def api_health():
             "live": True,
             # 【新增 v2.14】静态页会先于服务重启更新，前端据此判断新能力是否可用
             "slice_resume": True, "ocr_terms": True, "wave_marks": True,
+            # 【新增 v2.20】前端据此显示算力状态与切换控件
+            "device_auto": True,
             "queued": sum(1 for t in TASKS.values() if t.get("status") == "queued"),
             "running": len(running),
             "tasks": len(TASKS), "uploads": len(UPLOADS),
@@ -2026,6 +2032,36 @@ def api_health():
                             and p.get("ready")],
             # 【新增 v1.7】本地润色模型是否就绪（只查文件与依赖，不加载）
             "llm": LP.available()[0]}
+
+
+# ─────────── 【新增 v2.20】算力设备状态 / 模式切换 / 重新检测 ───────────
+# 有显卡优先显卡；显卡掉线、显存不足等异常会在 transcribe / llm_polish 内部
+# 自动回退 CPU，并写进 status().fallbacks，这里只做只读展示与手动恢复。
+
+@app.get("/api/device/status")
+def api_device_status():
+    """只读探测 ASR / 本地润色可用后端与回退记录，不加载模型权重。"""
+    return DA.status()
+
+
+@app.post("/api/device/prefer")
+def api_device_prefer(payload: dict):
+    """设置算力模式：auto（有卡优先卡）/ cpu（强制 CPU）/ gpu（优先卡）。"""
+    try:
+        val = DA.set_prefer((payload or {}).get("prefer"))
+    except ValueError as exc:
+        return JSONResponse({"error": str(exc)}, status_code=400)
+    return {"ok": True, "prefer": val, "status": DA.status()}
+
+
+@app.post("/api/device/reset")
+def api_device_reset(payload: dict = None):
+    """清除显卡故障黑名单并立即重新探测，用于驱动恢复后手动切回显卡。"""
+    kind = ((payload or {}).get("kind") or "all")
+    if kind not in ("all", "asr", "llm"):
+        return JSONResponse({"error": "kind 只支持 all / asr / llm"}, status_code=400)
+    DA.reset(kind)
+    return {"ok": True, "status": DA.status()}
 
 
 # ─────────── 【新增 v2.14】识别分片缓存：查看 / 手动清理 ───────────

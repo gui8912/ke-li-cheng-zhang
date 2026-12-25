@@ -1295,6 +1295,28 @@
           <div id="packOut" class="qhint" style="white-space:pre-wrap;max-height:200px;overflow:auto">点「检查状态」看本机模型清单与待补文件。</div>
         </div>
       </details>
+      <!-- 【新增 v2.20】算力状态 / 显卡优先与自动回退 -->
+      <details style="margin-top:10px" id="devDetails">
+        <summary class="qhint">【v2.20】算力状态 / 有显卡优先显卡 · 异常自动回退 CPU</summary>
+        <div style="padding:8px 4px;line-height:1.8">
+          <div class="qhint" style="margin-bottom:8px">
+            转写与本地润色都会优先使用可用显卡；显卡掉线、显存不足等异常会自动切回 CPU
+            重跑当前片 / 当前块，已完成片由断点续传缓存接回，不会丢进度。
+            显卡异常后冷却 30 分钟再自动重试，也可手动「重新检测」。
+          </div>
+          <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin-bottom:8px">
+            <label class="qhint">算力模式
+              <select id="devPrefer" style="margin-left:4px">
+                <option value="auto">自动（有显卡优先显卡）</option>
+                <option value="cpu">仅 CPU</option>
+                <option value="gpu">优先显卡（不可用仍回退）</option>
+              </select>
+            </label>
+            <button id="devReset">重新检测显卡</button>
+          </div>
+          <div id="devOut" class="qhint" style="white-space:pre-wrap;max-height:180px;overflow:auto">点「重新检测显卡」查看本机算力后端。</div>
+        </div>
+      </details>
     </div>
     <div class="foot">
       <span class="qhint" style="margin-right:auto" id="cloudFoot"></span>
@@ -3027,6 +3049,7 @@ async function openCloudCfg(){
     cloudFill(st);
     $('#cloudFoot').textContent = st.enabled ? '当前：云端模型' : '当前：本地模型';
     $('#cloudResult').hidden = true;
+    await devStatus();                       // 【新增 v2.20】顺带刷新算力后端状态
   }catch(e){ toast('读取模型设置失败'); }
 }
 function cloudResult(msg, ok){
@@ -3097,6 +3120,52 @@ $('#packCheck').onclick = packCheck;
 $('#packUpdate').onclick = packUpdate;
 $('#packDry').onclick = ()=>packRepair(true);
 $('#packRepair').onclick = ()=>packRepair(false);
+
+/* ---------- 【新增 v2.20】算力状态 / 显卡优先与自动回退 ---------- */
+function devRender(d){
+  const fmt = (kind, title) => {
+    const x = d[kind] || {};
+    const detected = x.available
+      ? `${x.backend}${x.name ? '（' + x.name + '）' : ''}${x.vram_gb ? ` · ${x.vram_gb}GB` : ''}`
+      : 'CPU';
+    const extra = x.disabled
+      ? ` · 已自动回退 CPU（${x.disabled_reason || '显卡异常'}，${x.retry_in_sec}s 后重试）`
+      : (!x.available && x.reason ? ` · ${x.reason}` : '');
+    return `  ${title}：当前 ${x.selected || detected} · 检测 ${detected}${extra}`;
+  };
+  const hits = Object.entries(d.crash_hits || {}).filter(([, v]) => v > 0)
+    .map(([k, v]) => `${k === 'asr' ? '识别' : '润色'}连续失败 ${v} 次`).join('、');
+  const lines = [
+    `算力模式：${({auto:'自动（有显卡优先显卡）',cpu:'仅 CPU',gpu:'优先显卡'})[d.prefer] || d.prefer}`,
+    fmt('asr', '语音识别'), fmt('llm', '本地润色'),
+    `本进程自动回退次数：识别 ${d.fallbacks?.asr || 0} · 润色 ${d.fallbacks?.llm || 0}`,
+    hits ? `连续失败退避：${hits}（冷却逐次加倍，成功后清零）` : '',
+    d.vulkan_index ? `Vulkan 设备索引：${d.vulkan_index}（按 Arc 独显锁定）` : ''];
+  $('#devPrefer').value = d.prefer || 'auto';
+  $('#devOut').textContent = lines.filter(Boolean).join('\n');
+}
+async function devStatus(){
+  $('#devOut').textContent = '正在探测算力后端…';
+  try{ devRender(await (await fetch('/api/device/status')).json()); }
+  catch(e){ $('#devOut').textContent = '读取失败：' + e; }
+}
+$('#devPrefer').onchange = async ()=>{
+  try{
+    const d = await (await fetch('/api/device/prefer', {method:'POST',
+      headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({prefer:$('#devPrefer').value})})).json();
+    if(d.error){ toast(d.error); return; }
+    devRender(d.status);
+  }catch(e){ toast('保存算力模式失败'); }
+};
+$('#devReset').onclick = async ()=>{
+  $('#devOut').textContent = '正在检测…';
+  try{
+    const d = await (await fetch('/api/device/reset', {method:'POST',
+      headers:{'Content-Type':'application/json'}, body:'{}'})).json();
+    devRender(d.status);
+  }catch(e){ $('#devOut').textContent = '检测失败：' + e; }
+};
 
 /* ---------- 【新增 v2.18】模型对比 ---------- */
 let cmpTimer = null;

@@ -1539,7 +1539,8 @@ python clean_transcript.py -i 已有字幕.srt --strict
 
 ## 硬件参考
 
-本机：Intel Ultra 7 265K / 63GB / **无独显**。
+本机：Intel Ultra 7 265K / 63GB / Intel Arc A770 16 GB（2026-12-25 启用，
+识别与本地润色均走显卡；详见文末「v2.20 算力自适应」）。
 
 | 引擎 | 实测倍率 | 1 小时网课 | 热词 | 时间戳 |
 |---|---|---|---|---|
@@ -1548,3 +1549,60 @@ python clean_transcript.py -i 已有字幕.srt --strict
 | **Qwen3-ASR-1.7B** | **1.37×** | **约 44 分钟** | 不支持 | **字级（对齐）** |
 
 CPU 足够，不需要显卡。Qwen3-ASR 用 bf16 比 fp32 快 45%（6.1s → 8.9s 于 15 秒样本），且识别质量更好，已设为默认。
+
+## v2.20 算力自适应（2026-12-25）：A770 已启用，有显卡优先显卡，异常自动回退 CPU
+
+本机 Intel Arc A770 16 GB（驱动 32.0.101.9261）已真正接入识别与本地润色。
+做法是复制一份独立 GPU 环境 `D:\AI\venvs\klcz-gpu`（原 WorkBuddy 默认环境零改动，
+随时可回滚），只替换两个后端：
+
+| 环节 | 已装后端 | 项目自动设置 |
+|---|---|---|
+| 本地 GGUF 润色（SayIt 4B / Qwen3-4B） | `llama-cpp-python 0.3.38` Vulkan wheel（`py3-none-win_amd64`，兼容 Python 3.13） | 锁定 A770 独显 + `n_gpu_layers=-1` 全量卸载 |
+| Qwen3-ASR / Paraformer 识别 | `torch 2.12.1+xpu` + Intel oneAPI 2025.3.2 runtime | `device="xpu:0"`、`dtype=bfloat16` |
+
+**两个关键坑**：① Vulkan 枚举顺序是 `0 = Intel(R) Graphics`（核显）、`1 = Arc A770`（独显），
+默认会选到核显；`device_auto.configure_vulkan_gpu()` 在导入 `llama_cpp` 前自动设
+`GGML_VK_VISIBLE_DEVICES=1`（可用 `ASR_VK_DEVICE` 覆盖）。② XPU 首次调用要 JIT 编译 SYCL
+内核约 30 秒，已设 `SYCL_CACHE_PERSISTENT=1` 与 `SYCL_CACHE_DIR` 落盘复用。
+
+**A770 实机基准**（`samples/test_lesson.mp3`，71.6 秒 / 331 字）：
+
+| 环节 | CPU | A770 | 说明 |
+|---|---|---|---|
+| Qwen3-ASR-1.7B + ForcedAligner | 52.3 s | 首轮 54.3 s → **稳态 24.0 s** | 首轮含 16.4 s 加载与 SYCL JIT；稳态约 **2.2×** |
+| SayIt-Polish 4B Q4_K_M | 约 27 s / 600 字 | **9.8 s / 367 字（含加载）** | Vulkan 全层卸载，输出质量与 CPU 一致 |
+
+默认 `auto` 下所有识别源都优先显卡；实测备选快速档 Paraformer 在 XPU 上
+（RTF 0.277）比 CPU（13.5×）慢，追求最快转 Paraformer 时可在「算力状态」
+切「仅 CPU」，Qwen3-ASR 与本地润色则保持显卡优先。
+
+四个 `.bat` 与「服务台」的启动解释器均已指向 `D:\AI\venvs\klcz-gpu`（旧环境自动兜底），
+服务台配置已备份为 `services.json.bak-2.20-gpu-20261225`。**回滚**：把 `.bat` 的 `PY`
+与服务台 `exe` 改回 `C:\Users\guiker\.workbuddy\binaries\python\envs\default\Scripts\python.exe` 即可。
+
+`device_auto.py` 负责探测与故障自愈：
+
+- 探测优先级：CUDA → XPU → DirectML（ASR）；`llama_supports_gpu_offload()`（本地润色）。
+  只查可用性，不加载模型权重，探测结果缓存 60 秒。
+- **有显卡优先显卡**；显卡掉线、显存不足、驱动/后端报错时自动切 CPU 重载，
+  只重跑当前片 / 当前块，已完成片由断点续传缓存接回，不丢进度。
+- 异常后进入黑名单冷却 30 分钟（`ASR_GPU_COOLDOWN_SEC` 可调），避免驱动不稳时反复踩雷；
+  冷却到期自动重试 GPU，驱动恢复后可自愈。
+- 界面：「润色模型设置」→「【v2.20】算力状态」可看实时后端、选 `auto / cpu / gpu`、
+  点「重新检测显卡」立即解除黑名单。
+- 命令行：`python transcribe.py -i 课.mp4 --device auto|cpu|xpu:0`（默认 `auto`）。
+- 配置：`config/device.json` 的 `{"prefer": "auto"}`，或环境变量 `ASR_DEVICE_PREFER`。
+- API：`GET /api/device/status`、`POST /api/device/prefer`、`POST /api/device/reset`。
+
+**审核补强（同日）**：
+
+- 异常判定：`oom` 改整词匹配、排除 `MemoryError`（宿主内存不足不再误伤 GPU）。
+- 冷却持久化到 `config/device_state.json`，**重启仍生效**；连续失败冷却指数退避
+  （30 分钟 ×2，封顶 24 小时），GPU 成功一次即清零。
+- 进程级崩溃保护：GPU 阶段写 `config/device_inflight.json` 哨兵（记 PID），正常退出
+  `atexit` 清除；若驱动把进程带崩，下次启动发现**死 PID** 哨兵即预判「上次 GPU 阶段
+  异常退出」先走 CPU（存活 PID 不误判，多进程互不干扰）。
+- GPU 异常回退时清掉缓存里的坏 GPU 模型实例（不再占显存 / 冷却后被复用再崩）；
+  模型对比的注入实例不触发全局替换，遇显卡错误自动冷却并 CPU 重跑该模型一次。
+- `device_auto` 探测与状态读写加锁；前端算力状态改为显示退避次数与「Vulkan 设备索引」。

@@ -425,6 +425,32 @@
 - 修复 416 与「200 带 Content-Range」的处理（实测 modelscope 对 Range 回 200+分片）。
 - 命令与界面入口不变：python model_packs.py repair / 设置弹窗「修复缺失文件」。
 
+【2.20 新增用法（2026-12-25）】A770 已启用 + 显卡优先与不稳定自动切换
+- 已建独立 GPU 环境 D:\AI\venvs\klcz-gpu（原默认环境零改动，可随时回滚）：
+  · 识别：torch 2.12.1+xpu + Intel oneAPI 2025.3.2 → 自动 xpu:0、bfloat16
+  · 本地 GGUF 润色：llama-cpp-python 0.3.38 Vulkan → 自动锁定 A770 + n_gpu_layers=-1
+  四个 .bat 与服务台均已指向该环境；服务台备份 services.json.bak-2.20-gpu-20261225。
+- 两个关键坑：Vulkan 设备 0 是核显、1 才是 A770，程序自动设
+  GGML_VK_VISIBLE_DEVICES=1（可用 ASR_VK_DEVICE 覆盖）；XPU 内核 JIT 缓存
+  已设 SYCL_CACHE_PERSISTENT=1 落盘复用。
+- 实测（71.6 秒 / 331 字课样本）：Qwen3-ASR 稳态 24.0s（CPU 52.3s，约 2.2×）；
+  SayIt 4B Vulkan 367 字 9.8s 含加载（CPU 约 27s/600 字）；
+  Paraformer 在 XPU 上可用但比 CPU 慢，切该快速档时可在算力状态选「仅 CPU」。
+- 自动切换：有显卡优先显卡；显卡掉线/显存不足/驱动报错时自动切 CPU 重载，
+  只重跑当前片或当前块，已完成片从断点续传缓存接回，不丢进度。
+  异常后冷却 30 分钟（ASR_GPU_COOLDOWN_SEC 可调）再自动重试，避免反复踩雷。
+- 界面入口：「润色模型设置」→「【v2.20】算力状态」，可选自动/仅CPU/优先显卡、点「重新检测显卡」。
+- 命令行：python transcribe.py -i 课.mp4 --device auto|cpu|xpu:0（默认 auto）。
+- 配置：config/device.json 的 {"prefer": "auto"}；环境变量 ASR_DEVICE_PREFER。
+- 查看状态：GET /api/device/status（显示 A770 15.6GB、Vulkan 索引、回退次数与冷却倒计时）。
+- 回滚：把 .bat 的 PY 与服务台 exe 改回
+  C:\Users\guiker\.workbuddy\binaries\python\envs\default\Scripts\python.exe 即可。
+- 审核补强：冷却与连续失败次数落盘 config/device_state.json（重启仍生效，
+  连续失败 30 分钟起指数退避、封顶 24 小时，GPU 成功一次清零）；
+  GPU 阶段写哨兵 config/device_inflight.json，驱动崩溃后下次启动先走 CPU
+  （只认死 PID，不影响同时在跑 GPU 的另一进程）；回退时清掉坏 GPU 模型缓存；
+  模型对比的注入实例遇显卡错误用 CPU 重跑该模型一次；oom 改整词匹配。
+
 【根治或备份建议】
 - 备份：代码目录可直接整目录拷贝；大文件在 D:\temp\课理成章\
   （media 1.4G、out 1G），用界面「备份与迁移」导出词表与配置即可，不必搬音视频。

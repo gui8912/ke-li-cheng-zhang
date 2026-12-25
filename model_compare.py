@@ -89,8 +89,21 @@ def run_compare(text, targets, progress=None) -> dict:
             r = LP.polish(text, log=lambda *_: None, llm=llm, model_label=label)
             rows.append(row_from(label, text, r, t))
         except Exception as exc:
-            rows.append({"label": label, "kind": t.get("kind") or "",
-                         "ok": False, "error": f"{exc.__class__.__name__}: {exc}"[:300]})
+            # 【新增 v2.20】注入实例不在 polish 内部回退；这里遇到显卡异常
+            # 标记冷却并用 CPU 重跑这同一个模型一次（load_local 会按黑名单走 CPU）。
+            import device_auto as DA
+            if (t.get("kind") == "local" and not t.get("_gpu_retry")
+                    and DA.is_device_error(exc)):
+                DA.disable("llm", exc, log=lambda *_: None)
+                sub = run_compare(text, [dict(t, _gpu_retry=True)], progress=None)
+                row = sub["rows"][0] if sub.get("rows") else {
+                    "label": label, "kind": "local", "ok": False,
+                    "error": f"{exc.__class__.__name__}: {exc}"[:300]}
+                row["retried_cpu"] = True
+                rows.append(row)
+            else:
+                rows.append({"label": label, "kind": t.get("kind") or "",
+                             "ok": False, "error": f"{exc.__class__.__name__}: {exc}"[:300]})
         finally:
             try:
                 del llm

@@ -22,6 +22,8 @@ import time
 import warnings
 from pathlib import Path
 
+import device_auto as DA          # 【新增 v2.20】有显卡优先显卡 / 异常自动回退 CPU
+
 warnings.filterwarnings("ignore")
 
 BASE = Path(__file__).resolve().parent
@@ -405,9 +407,62 @@ def _emit(progress, pct: float, stage: str = ""):
         pass
 
 
+def _drop_gpu_model_caches() -> None:
+    """【新增 v2.20】GPU 异常后清掉已缓存的 GPU 模型实例。
+
+    不清理的话坏实例会一直占着显存，而且冷却结束后还可能被再次复用、再崩一次；
+    CPU 模型实例与正在别处引用的对象不受影响（只从缓存字典里摘掉引用）。
+    """
+    for cache_dict in (_QWEN3_CACHE, _MODEL_CACHE):
+        for key in list(cache_dict.keys()):
+            if isinstance(key, tuple) and len(key) > 1 and key[1] != "cpu":
+                cache_dict.pop(key, None)
+
+
 def transcribe(wav: Path, cfg: dict, hotword: str, device: str,
                language: str = "Chinese", log=print, progress=None,
                on_slice=None, cache=None) -> dict:
+    """【修改 v2.20】有显卡优先显卡；显卡异常自动回退 CPU 并重跑。
+
+    重跑不会白干：逐片缓存已把成功片落盘，命中的片直接复用，只补失败那一片。
+    显式传 "cpu" / "cuda:0" 等具体设备时尊重显式指定，不走自适应。
+    GPU 阶段写哨兵（mark_inflight）：驱动把进程带崩时来不及回退，下次启动由
+    device_auto 判定并先走 CPU；正常 Python 异常由这里回退并清哨兵。
+    """
+    actual, _meta = DA.resolve_asr(device, log)
+    used = actual
+    gpu = actual != "cpu"
+    if gpu:
+        DA.mark_inflight("asr", actual)
+    try:
+        item = _transcribe_once(wav, cfg, hotword, actual, language, log,
+                                progress, on_slice, cache)
+    except Exception as exc:
+        if gpu and DA.is_device_error(exc):
+            DA.disable("asr", exc, log)
+            # 【新增 v2.20】坏 GPU 实例从缓存摘除，避免占显存 / 冷却后复用再崩
+            _drop_gpu_model_caches()
+            DA.clear_inflight("asr")
+            log("显卡不可用，已自动切回 CPU 重新识别（已完成片从断点续传缓存接回）")
+            item = _transcribe_once(wav, cfg, hotword, "cpu", language, log,
+                                    progress, on_slice, cache)
+            used = "cpu"
+        else:
+            # 非显卡异常（如音频静音、文本为空）：不是驱动崩溃，哨兵清掉
+            if gpu:
+                DA.clear_inflight("asr")
+            raise
+    else:
+        if gpu:
+            DA.clear_inflight("asr")
+            DA.note_success("asr")       # 【新增 v2.20】GPU 成功一次，退避计数归零
+    item["_device"] = used
+    return item
+
+
+def _transcribe_once(wav: Path, cfg: dict, hotword: str, device: str,
+                     language: str = "Chinese", log=print, progress=None,
+                     on_slice=None, cache=None) -> dict:
     """【修改 v2.14】新增可选 cache（slice_cache.SliceCache）。
 
     传 None 时行为与 v2.13 **逐字节一致**；传缓存对象时，每一片识别完落盘，
@@ -763,7 +818,9 @@ def _run_qwen3(wav: Path, cfg: dict, device: str, language: str, log, progress=N
     if cached_all:
         log(f"断点续传：{total} 片全部命中缓存，跳过模型加载")
     else:
-        model = _QWEN3_CACHE.get(cfg["model"])
+        # 【修改 v2.20】缓存键带上实际设备：GPU 实例异常后回退 CPU 时，
+        # 绝不能再拿到同一个坏实例。
+        model = _QWEN3_CACHE.get((cfg["model"], device))
         if model is None:
             log(f"加载 {cfg['model']}（本地缓存优先）")
             t0 = time.time()
@@ -781,7 +838,7 @@ def _run_qwen3(wav: Path, cfg: dict, device: str, language: str, log, progress=N
                 max_inference_batch_size=1,
                 max_new_tokens=QWEN3_MAX_NEW_TOKENS,
             )
-            _QWEN3_CACHE[cfg["model"]] = model
+            _QWEN3_CACHE[(cfg["model"], device)] = model
             log(f"模型就绪，耗时 {time.time() - t0:.1f}s")
 
     lang = None if language in (None, "", "auto") else language
@@ -973,7 +1030,7 @@ def write_outputs(item: dict, stem: str, outdir: Path, meta: dict) -> dict:
 # ────────────────────────── 主流程 ──────────────────────────
 
 def run_pipeline(src: Path, model_key: str = "paraformer", do_clean: bool = True,
-                 outdir=None, device: str = "cpu", hotword_file=None,
+                 outdir=None, device: str = "auto", hotword_file=None,
                  language: str = "Chinese", log=print,
                  provider_key: str = None, use_script_track: bool = False,
                  itn: bool = True, termfix: bool = True,
@@ -1070,7 +1127,8 @@ def run_pipeline(src: Path, model_key: str = "paraformer", do_clean: bool = True
     meta = {
         "source": str(src),
         "model": cfg["model"],
-        "device": device,
+        # 【修改 v2.20】记录实际生效设备（auto 可能在显卡异常后回退为 cpu）
+        "device": item.get("_device") or device,
         "elapsed_s": item.get("_cost_s", round(dur, 1)),
         "hotwords": len(hotword.split()) // 2 if hotword else 0,
         "provider": prov.id,                 # 【新增 v1.3】
@@ -1270,7 +1328,8 @@ def main():
     ap.add_argument("-o", "--outdir", default=str(BASE / "out"))
     ap.add_argument("--model", choices=list(MODELS), default="qwen3-asr",
                     help="默认 qwen3-asr（精度优先）；要快要热词选 paraformer")
-    ap.add_argument("--device", default="cpu", help="cpu 或 cuda:0")
+    ap.add_argument("--device", default="auto",
+                    help="auto（【新增 v2.20】有显卡优先显卡，异常自动回退 CPU）/ cpu / cuda:0")
     ap.add_argument("--language", default="Chinese",
                     help="语种提示：Chinese / auto（仅 Qwen3-ASR 生效）")
     ap.add_argument("--hotword-file", default=str(HOTWORD_FILE))
