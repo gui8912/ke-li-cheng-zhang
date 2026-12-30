@@ -682,6 +682,7 @@ def polish(text, log=print, progress=None, llm=None, model_label=None):
     total = len(chunks)
     emit(0, total, "开始分块润色")
     fallback = 0
+    fallback_chars = 0          # 保留原文块的总字数（防止块数占比掩盖大块回退）
     first_fallback = ""
     with _RUN_LOCK:
         for i, ck in enumerate(chunks, 1):
@@ -715,6 +716,7 @@ def polish(text, log=print, progress=None, llm=None, model_label=None):
                 if i == 1:
                     first_fallback = why
                 fallback += 1
+                fallback_chars += len(ck)
                 # 单块出问题不拖垮整稿：这一块保留原文，宁可略生硬也不丢内容
                 log(f"第 {i} 块未通过检查（{why}），保留原文")
                 part = ck
@@ -764,6 +766,10 @@ def polish(text, log=print, progress=None, llm=None, model_label=None):
         "chunk_chars": limit,
         "tail_restored": restored,     # 【新增 v2.4】自动补回的块尾句数量
         "fallback_chunks": fallback,   # 【新增 v2.5】保留原文、未润色的块数
+        # 【新增 v2.22】回退块字数占比：防止靠大量保留原文刷低语气词/幻觉指标
+        "fallback_chars": fallback_chars,
+        "fallback_char_ratio": round(min(
+            1.0, fallback_chars / max(1, sum(len(c) for c in chunks))), 3),
         # 【新增 v2.12-p7】首块不合格的原因；空串表示首块正常。
         # 前端据此给更醒目的提示（首块往往是整稿最长、最容易概括的一块）。
         "first_chunk_fallback": first_fallback,

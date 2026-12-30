@@ -338,12 +338,61 @@ def normalize_timestamps(ts: list, duration_ms=None,
     return out, report
 
 
-def align_sentences(text: str, ts: list, duration_ms=None) -> list:
+# 【新增 v2.22】片末假句号软切分（借鉴 LanceLRQ/qwen3-asr-service
+# sentence_segmenter.py 的「块末是否强切看停顿证据」思路，MIT；本仓库无 LICENSE，
+# 按机制自行实现）。Qwen3 逐片独立识别，片尾常被模型补一个「。」；合并后若切点
+# 两侧语音并未停（间隙 < 0.6s），这个句号只是切片伪影。这里只把它不当硬切句点，
+# **文字一个不改、缓存键与片缓存结构不变**，可用 ASR_SOFT_PIECE_BOUNDARY=0 关闭。
+PIECE_SOFT_GAP_MS = 600
+
+
+def _soft_boundary_enabled() -> bool:
+    return os.environ.get("ASR_SOFT_PIECE_BOUNDARY", "1") != "0"
+
+
+def _soft_piece_cut_indices(text: str, piece_end_offsets, ts: list,
+                            gap_ms: float = PIECE_SOFT_GAP_MS) -> set:
+    """找出落在片末、且前后字间隙过短（语音未停）的句末标点字符下标。"""
+    if not text or not ts or not piece_end_offsets:
+        return set()
+    n_b = len(text)
+    ends = set()
+    for x in list(piece_end_offsets)[:-1]:   # 最后一片末尾不在抑制之列
+        try:
+            p = int(x)
+        except (TypeError, ValueError):
+            continue
+        if 0 < p < n_b:
+            ends.add(p)
+    if not ends:
+        return set()
+    eff_cum = [0] * (n_b + 1)
+    for k, ch in enumerate(text):
+        eff_cum[k + 1] = eff_cum[k] + (0 if ch in PUNCT else 1)
+    soft = set()
+    for i, ch in enumerate(text):
+        p = i + 1
+        if ch not in SENT_END or p not in ends:
+            continue
+        tail = eff_cum[i] - 1
+        head = eff_cum[i + 1]
+        if tail < 0 or head >= len(ts):
+            continue
+        gap = ts[head][0] - ts[tail][1]
+        if 0 <= gap < gap_ms:
+            soft.add(i)
+    return soft
+
+
+def align_sentences(text: str, ts: list, duration_ms=None,
+                    piece_end_offsets=None) -> list:
     """把整段文本按句末标点切片，用字级时间戳给每句赋起止时间。
 
     FunASR 的 timestamp 是逐字的 [[start_ms, end_ms], ...]，只对应非标点字符。
     【v2.21】进入切句前先经 normalize_timestamps 净化，脏时间戳不再让切句
     抛 TypeError 或产出倒挂字幕。
+    【v2.22】可选 piece_end_offsets（各片在拼接 text 中的结束偏移）用于抑制
+    片末假句号造成的碎句；不传时行为与旧版完全一致。
     """
     if not text:
         return []
@@ -351,7 +400,23 @@ def align_sentences(text: str, ts: list, duration_ms=None) -> list:
         return [{"text": text.strip(), "start": 0, "end": 0}]
     ts, _ = normalize_timestamps(ts, duration_ms=duration_ms)
 
-    parts = re.split(r"(?<=[%s])" % re.escape(SENT_END), text)
+    soft = set()
+    if piece_end_offsets and _soft_boundary_enabled():
+        soft = _soft_piece_cut_indices(text, piece_end_offsets, ts)
+
+    if not soft:
+        parts = re.split(r"(?<=[%s])" % re.escape(SENT_END), text)
+    else:
+        # 遇到软切点标点不在其后断开，把相邻片段并回一句；文字保持原样
+        parts, buf = [], []
+        for i, ch in enumerate(text):
+            buf.append(ch)
+            if ch in SENT_END and i not in soft:
+                parts.append("".join(buf))
+                buf = []
+        if buf:
+            parts.append("".join(buf))
+
     out, idx = [], 0
     for p in parts:
         p = p.strip()
@@ -396,10 +461,63 @@ def _split_by_word(seg: str, limit: int) -> list:
     return out
 
 
+# 弱收尾字：切在这里上一行像没说完（借鉴 OneAsr boundary_rules 的弱收尾代价思想）
+_WEAK_TAIL_CHARS = set("的了着但")
+_PIECE_ADJUST_ROUNDS = 3      # 最多扫 3 轮收敛，与「多轮稳定重切」上限一致
+
+
+def _first_word(s: str) -> str:
+    """取句首第一个 jieba 词（长度超 4 字时保守取前 2 字，防一次挪太长）。"""
+    if not s:
+        return ""
+    global _JIEBA
+    if _JIEBA is None:
+        _split_by_word("预热", 2)      # 复用其懒加载初始化
+    for w in _JIEBA.cut(s):
+        if not w.strip():
+            continue
+        return w if len(w) <= 4 else w[:2]
+    return ""
+
+
+def _adjust_weak_endings(pieces: list, limit: int) -> list:
+    """微调相邻片段边界，避免上一行以「的/了/着/但」收尾。
+
+    只把下一片的首个词挪到上一片末尾：不删字、不加字、不改标点，拼接严格不变；
+    挪动后上一片不超 MAX_CUE_CHARS 硬上限、下一片不少于 4 字、且上一片不再以
+    弱收尾字结束才接受。
+    """
+    out = list(pieces)
+    for _ in range(_PIECE_ADJUST_ROUNDS):
+        changed = False
+        for i in range(len(out) - 1):
+            a, b = out[i], out[i + 1]
+            # 只处理无首尾空白片段，保证挪动后 na + nb 与 a + b 逐字符严格相等
+            if not a or not b or a != a.strip() or b != b.strip():
+                continue
+            if a[-1] not in _WEAK_TAIL_CHARS:
+                continue
+            w = _first_word(b)
+            if not w or not w.strip():
+                continue
+            na, nb = a + w, b[len(w):]
+            if len(na) > MAX_CUE_CHARS or len(na) > limit + 4:
+                continue
+            if len(nb) < 4 or nb[:1] in "，。、；：！？,.;:!?":
+                continue
+            if na[-1] in _WEAK_TAIL_CHARS:
+                continue
+            out[i], out[i + 1] = na, nb
+            changed = True
+        if not changed:
+            break
+    return out
+
+
 def split_cue(text: str, limit: int = MAX_LINE) -> list:
     """把长句切成适合字幕的短行。
 
-    先按标点切，再按词边界切，最后合并过短片段。
+    先按标点切，再按词边界切，最后合并过短片段并微调弱收尾边界。
     顿号不切：「出租、出借证照」是一个整体。
     """
     text = text.strip()
@@ -420,7 +538,10 @@ def split_cue(text: str, limit: int = MAX_LINE) -> list:
             merged[-1] += x
         else:
             merged.append(x)
-    return [m for m in merged if m.strip()] or [text]
+    merged = [m for m in merged if m.strip()] or [text]
+    if len(merged) > 1 and os.environ.get("ASR_CUT_AVOID_WEAK_END", "1") != "0":
+        merged = _adjust_weak_endings(merged, limit)
+    return merged
 
 
 def cues_with_time(sentences: list) -> list:
@@ -1094,9 +1215,15 @@ def _run_qwen3(wav: Path, cfg: dict, device: str, language: str, log, progress=N
     full = "".join(texts).strip()
     if not full:
         raise RuntimeError("识别返回空结果：音频可能是静音或过短")
+    # 各片结束位置（相对 full 的字符偏移），仅用于合并层抑制片末假句号，
+    # 不写入片缓存、不改变缓存键与字幕文字。
+    piece_ends, _acc = [], 0
+    for t in texts:
+        _acc += len(t)
+        piece_ends.append(_acc)
     tail = f"，其中 {silent} 片静音" if silent else ""
     log(f"转写 {len(full)} 字，对齐 {len(ts)} 个字{tail}")
-    return {"text": full, "timestamp": ts}
+    return {"text": full, "timestamp": ts, "piece_end_offsets": piece_ends}
 
 
 
@@ -1174,7 +1301,9 @@ def write_outputs(item: dict, stem: str, outdir: Path, meta: dict) -> dict:
                       "start": int(s.get("start", 0)),
                       "end": int(s.get("end", 0))} for s in sents]
     else:
-        sentences = align_sentences(text, clean_ts, duration_ms=dur_ms)
+        sentences = align_sentences(
+            text, clean_ts, duration_ms=dur_ms,
+            piece_end_offsets=item.get("piece_end_offsets"))
     if not sentences:
         sentences = [{"text": text, "start": 0, "end": 0}]
     if not use_sents and sents and ts_report.get("alignment_error"):
@@ -1197,6 +1326,8 @@ def write_outputs(item: dict, stem: str, outdir: Path, meta: dict) -> dict:
     # modified: 落盘字级时间戳，文稿对齐（align.py）直接复用，不必重跑模型
     payload = {"meta": meta, "text": text, "sentences": sentences,
                "timestamps": clean_ts, "timestamp_report": ts_report}
+    if item.get("piece_end_offsets"):
+        payload["piece_end_offsets"] = item["piece_end_offsets"]
     # modified(v1.2): 原子写。这个 json 同时是 unique_stem 去重和文稿对齐的
     # 依据，半截文件会让两者悄悄退化（误覆盖旧产物 / 对齐报「没时间戳」）。
     meta_path = outdir / f"{stem}.json"

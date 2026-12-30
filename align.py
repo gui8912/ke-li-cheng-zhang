@@ -26,6 +26,7 @@ bombista 的 HIGH / REVIEW / FAIL + 命名信号）
 """
 
 import math                  # modified(v1.2): 时间戳合法性校验
+import os
 import re
 
 from rapidfuzz import fuzz
@@ -45,6 +46,23 @@ GAP_OUTLIER_RATIO = 3.0     # 与相邻行间隔超过中位数的 3 倍（或�
 GAP_OUTLIER_MIN_SAMPLES = 2  # 至少两个历史间隔才判异常
 SHORT_LINE_CHARS = 6        # 有效字 <= 此值算短句，只在近处找匹配
 SHORT_LINE_WINDOW = 80      # 短句的搜索窗口（字）
+
+# 【新增 v2.22】数字 / 百分比读法等价辅助匹配（借鉴 moglearn/ciada 的「数字多
+# 读音候选让原文决定」思路，Apache-2.0；本仓库无 LICENSE，不复制其代码，纯自写
+# 规则表）。只当原字面匹配不足 HIGH 且等价匹配显著更好（或把 FAIL 救到 0.82 以上）
+# 才采用；不改动 asr_text、文稿 text 与字级时间戳本身。
+NUM_EQUIV_MIN_GAIN = 0.12       # 相对原 match 至少提升 12 个百分点
+NUM_EQUIV_MIN_MATCH = 0.75      # 已有匹配时的最低等价匹配率
+NUM_EQUIV_RESCUE_MIN = 0.82     # 原匹配 FAIL 时的「救回」门槛（从严）
+
+_CN_DIG = {"零": 0, "〇": 0, "一": 1, "二": 2, "两": 2, "三": 3,
+           "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9}
+_CN_UNITS = {"十": 10, "百": 100, "千": 1000, "万": 10000}
+_CN_NUM_CHARS = set(_CN_DIG) | set(_CN_UNITS)
+_CN_SCAN_SET = _CN_NUM_CHARS | {"点"}
+_ARABIC_RE = re.compile(r"[0-9]+(?:\.[0-9]+)?")
+_CN_RUN_RE = re.compile(r"[零〇一二三四五六七八九十百千万两点]+")
+_MEASURE_WORDS = set("个家条款项年月日倍次批岁名盒瓶支片袋元")
 
 SIGNAL_TEXT = {
     "no-anchor": "整句没在识别稿里找到，时间由前后行插值",
@@ -212,6 +230,128 @@ def _eff(s: str) -> str:
     return "".join(c for c in s if c not in PUNCT)
 
 
+def _parse_cn_num(s: str):
+    """保守解析中文数字串（十五 / 二百 / 两百 / 三点五 / 二零二六），失败返回 None。"""
+    if not s or len(s) > 12:
+        return None
+    # 4 位纯数字字串按年份逐位读法处理（二零二六 → 2026）
+    if len(s) == 4 and all(c in _CN_DIG for c in s):
+        return int("".join(str(_CN_DIG[c]) for c in s))
+    if "点" in s:
+        head, _, tail = s.partition("点")
+        if not tail or any(c not in _CN_DIG for c in tail):
+            return None
+        whole = _parse_cn_num(head) if head else 0
+        if whole is None:
+            return None
+        frac = "".join(str(_CN_DIG[c]) for c in tail)
+        return float(f"{int(whole)}.{frac}")
+    total, num = 0, 0
+    for ch in s:
+        if ch in _CN_DIG:
+            num = _CN_DIG[ch]
+        elif ch in _CN_UNITS:
+            total += (num or 1) * _CN_UNITS[ch]
+            num = 0
+        else:
+            return None
+    val = total + num
+    # 纯并列数字如「一二」「二三」不当作十二理解（上面循环本算 3，直接拒掉）
+    if all(c in _CN_DIG for c in s) and len(s) >= 2:
+        return None
+    return val
+
+
+def _num_key(v) -> str:
+    f = float(v)
+    return str(int(f)) if f.is_integer() else f"{f:g}"
+
+
+def _match_tokens(s: str):
+    """把有效字串切成 (tokens, spans)，数字块合并为数值 token，其余每字一个 token。
+
+    spans[k] = (start, end) 是该 token 在原字符串 s 中的半开字符区间，用于把
+    模糊匹配结果精确还原回原字下标（即时间戳下标）。
+    """
+    tokens, spans = [], []
+    i, n = 0, len(s)
+    while i < n:
+        if s.startswith("百分之", i):
+            m = _CN_RUN_RE.match(s, i + 3)
+            v = _parse_cn_num(m.group(0)) if m else None
+            if v is not None:
+                tokens.append("P:" + _num_key(v))
+                spans.append((i, m.end()))
+                i = m.end()
+                continue
+        ch = s[i]
+        if "0" <= ch <= "9":
+            m = _ARABIC_RE.match(s, i)
+            body = m.group(0)
+            j = m.end()
+            if j < n and s[j] == "%":
+                tokens.append("P:" + _num_key(body))
+                spans.append((i, j + 1))
+                i = j + 1
+            else:
+                tokens.append("N:" + _num_key(body))
+                spans.append((i, j))
+                i = j
+            continue
+        if ch in _CN_SCAN_SET:
+            m = _CN_RUN_RE.match(s, i)
+            run = m.group(0)
+            use = None
+            if 2 <= len(run) <= 10:
+                # 含十/百/千/点/两的复字数词，或 4 位年份读法
+                if (any(c in run for c in "十百千万点两")) or (
+                        len(run) == 4 and all(c in _CN_DIG for c in run)):
+                    use = run
+            elif len(run) == 1 and i + 1 < n and s[i + 1] in _MEASURE_WORDS:
+                use = run
+            v = _parse_cn_num(use) if use else None
+            if v is not None:
+                tokens.append("N:" + _num_key(v))
+                spans.append((i, i + len(use)))
+                i += len(use)
+                continue
+        tokens.append(f"C:{ch}")
+        spans.append((i, i + 1))
+        i += 1
+    return tokens, spans
+
+
+def _num_equiv_align(se: str, window: str, cursor: int, n_ts: int):
+    """数字等价 token 序列上的局部对齐；返回 (a, b, score, match, lead_skip) 或 None。"""
+    t_se, sp_se = _match_tokens(se)
+    t_win, sp_win = _match_tokens(window)
+    if not t_win or not any(t.startswith(("N:", "P:")) for t in t_se):
+        return None
+    code_of = {}
+
+    def enc(tokens):
+        out = []
+        for t in tokens:
+            if t not in code_of:
+                code_of[t] = chr(0xE000 + len(code_of))
+            out.append(code_of[t])
+        return "".join(out)
+
+    al = fuzz.partial_ratio_alignment(enc(t_se), enc(t_win))
+    if not al or al.score < 60 or al.dest_end <= al.dest_start:
+        return None
+    ws = sp_win[al.dest_start][0]
+    we = sp_win[min(al.dest_end - 1, len(sp_win) - 1)][1]
+    a, b = cursor + ws, cursor + we
+    if b <= a or a >= n_ts:
+        return None
+    b = min(b, n_ts)
+    match = _match_ratio(se, b - a, al.score / 100.0)
+    lead_src = sp_se[al.src_start][0] if al.src_start < len(sp_se) else len(se)
+    lead_skip = lead_src >= max(2, len(se) // 4)
+    return a, b, round(al.score / 100.0, 4), match, lead_skip, ws
+
+
 def split_sentences(text: str) -> list:
     """按句末标点与换行切句；少于 2 个有效字的碎片并回上一句。"""
     text = (text or "").replace("\r\n", "\n").replace("\r", "\n")
@@ -333,6 +473,7 @@ def align(script: str, asr_text: str, timestamps: list) -> dict:
             continue
         window = asr_eff[cursor:cursor + win_len]
         al = fuzz.partial_ratio_alignment(se, window)
+        hit = None          # (a, b, score, match, signals, num_equiv)
         if al and al.score >= 55 and al.dest_end > al.dest_start:
             a = cursor + al.dest_start
             b = cursor + al.dest_end
@@ -346,8 +487,38 @@ def align(script: str, asr_text: str, timestamps: list) -> dict:
                 signals.append("lead-skip")
             if len(se) <= 3 and match < 0.95:
                 signals.append("short-line")
-            rows.append({"text": s, "a": a, "b": b, "score": al.score / 100.0,
+            hit = (a, b, al.score / 100.0, match, signals, False)
+
+        # 【新增 v2.22】数字/百分比读法等价补充：
+        # 采纳条件（满足其一）——①原 FAIL 且等价匹配 ≥0.82 救回；
+        # ②等价匹配 ≥0.75 且比原 match 高 ≥0.12；③等价匹配把原字面漏掉的
+        # 窗口前段字找回（起点更准：ws < 原 dest_start）且 match 降幅 ≤0.02。
+        cur_match = hit[3] if hit else 0.0
+        if (os.environ.get("ASR_ALIGN_NUM_EQUIV", "1") != "0"
+                and any(c.isdigit() or c in _CN_SCAN_SET or c == "%" for c in se)):
+            cand = _num_equiv_align(se, window, cursor, n)
+            if cand is not None:
+                a2, b2, score2, match2, lead2, ws2 = cand
+                ok_gain = (hit is not None and match2 >= cur_match + NUM_EQUIV_MIN_GAIN
+                           and match2 >= NUM_EQUIV_MIN_MATCH)
+                ok_rescue = (hit is None and match2 >= NUM_EQUIV_RESCUE_MIN)
+                ok_lead = (hit is not None and ws2 < al.dest_start
+                           and match2 >= max(NUM_EQUIV_MIN_MATCH, cur_match - 0.02))
+                if ok_gain or ok_rescue or ok_lead:
+                    sig2 = []
+                    if match2 < BAND_HIGH:
+                        sig2.append("weak-match")
+                    if lead2:
+                        sig2.append("lead-skip")
+                    if len(se) <= 3 and match2 < 0.95:
+                        sig2.append("short-line")
+                    hit = (a2, b2, score2, match2, sig2, True)
+
+        if hit is not None:
+            a, b, score, match, signals, n_eq = hit
+            rows.append({"text": s, "a": a, "b": b, "score": score,
                          "match": match, "signals": signals,
+                         "num_equiv": n_eq,
                          "band": _band_of(match, signals), "interpolated": False})
             # 允许回退两个字：讲课时常有「这个 / 那么」被 ASR 吞掉
             cursor = max(cursor, b - 2)
@@ -357,10 +528,11 @@ def align(script: str, asr_text: str, timestamps: list) -> dict:
             head = se[:min(8, len(se))]
             tail_only = bool(head) and asr_full.find(head, n) >= 0
             rows.append({"text": s, "a": None, "b": None, "score": 0.0,
-                         "match": 0.0,
+                         "match": 0.0, "num_equiv": False,
                          "signals": ["no-timestamp" if tail_only else "no-anchor"],
                          "band": "FAIL", "interpolated": True})
 
+    num_equiv_count = sum(1 for r in rows if r.get("num_equiv"))
     matched = sum(1 for r in rows if r.get("a") is not None)
     if matched == 0:
         raise ValueError("文稿与识别内容差异过大，找不到可对齐的句子；请确认文稿与音频是同一门课")
@@ -460,12 +632,14 @@ def align(script: str, asr_text: str, timestamps: list) -> dict:
              "match": round(float(r.get("match") or 0.0), 3),
              "band": r["band"], "signals": list(r.get("signals") or []),
              "interpolated": bool(r.get("interpolated")),
+             "num_equiv": bool(r.get("num_equiv")),
              "asr_text": r.get("asr_text") or ""}
             for r in rows
         ],
         "similarity": round(overall, 3),
         "matched": matched,
         "total": len(rows),
+        "num_equiv_count": num_equiv_count,
         # 【新增 v2.15】三档统计、非 HIGH 行清单与可落盘的 Markdown 报告
         "bands": bands,
         "flagged": flagged,

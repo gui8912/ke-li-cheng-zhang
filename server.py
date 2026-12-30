@@ -326,6 +326,45 @@ def build_plain_text(cues: list, mode: str = "para", blank: bool = True,
     return sep.join(paras)
 
 
+# 【新增 v2.22】导出层字幕显示余量（借鉴 chosenecho/qwen3-asr-server
+# display_times「Optional subtitle margins in existing pauses. Keep alignment
+# unchanged.」思路，MIT；自行实现）。
+# 铁律：只在 /api/export 下载 SRT / VTT 时按需应用，**绝不接入 /api/save（.edited.srt）
+# 与 /api/align（.aligned.srt）落盘**，防止 /api/draft 读回时把余量污染进 state.cues
+# 校对底稿或波形打点。纯函数返回新列表，不改传入对象。
+MARGIN_MIN_GAP = 0.16        # 相邻两条原间隙至少 0.16s 才允许利用
+MARGIN_LEAD_MAX = 0.20       # 本条最多提前 0.20s 出现
+MARGIN_TRAIL_MAX = 0.30      # 上条最多延后 0.30s 消失
+MARGIN_LEAD_RATIO = 0.30     # 前扩占间隙比例
+MARGIN_TRAIL_RATIO = 0.45    # 后延占间隙比例（合计 ≤75%，始终保留 ≥25% 原间隙）
+
+
+def apply_display_margin(cues: list) -> list:
+    out = []
+    for c in cues or []:
+        d = dict(c) if isinstance(c, dict) else c
+        if isinstance(d, dict):
+            try:
+                st, et = float(d["start"]), float(d["end"])
+                d["start"], d["end"] = max(0.0, st), max(max(0.0, st), et)
+            except (KeyError, TypeError, ValueError):
+                pass
+        out.append(d)
+    good = [i for i, x in enumerate(out)
+            if isinstance(x, dict) and isinstance(x.get("start"), float)
+            and isinstance(x.get("end"), float)]
+    for ia, ib in zip(good, good[1:]):
+        a, b = out[ia], out[ib]
+        gap = b["start"] - a["end"]
+        if gap < MARGIN_MIN_GAP:
+            continue
+        a["end"] = round(a["end"] + min(MARGIN_TRAIL_MAX, gap * MARGIN_TRAIL_RATIO), 3)
+        b["start"] = round(max(0.0, b["start"] - min(MARGIN_LEAD_MAX, gap * MARGIN_LEAD_RATIO)), 3)
+        if b["start"] < a["end"]:
+            b["start"] = a["end"]
+    return out
+
+
 def cues_to_srt(cues: list) -> str:
     def fmt(t):
         t = max(0.0, float(t))
@@ -1962,8 +2001,12 @@ def export_file(payload: dict):
             return JSONResponse({"error": str(exc)}, status_code=400)
 
     if kind == "srt":
+        if payload.get("display_margin", payload.get("margin", False)) is True:
+            cues = apply_display_margin(cues)
         content, ext, mime = cues_to_srt(cues), "srt", "text/plain"
     elif kind == "vtt":                                  # modified: 新增 WebVTT
+        if payload.get("display_margin", payload.get("margin", False)) is True:
+            cues = apply_display_margin(cues)
         content, ext, mime = cues_to_vtt(cues), "vtt", "text/vtt"
     elif kind == "txt":
         # 【修改 v1.6】原来固定「每句一行」，现在按导出设置分段
@@ -2012,7 +2055,7 @@ def api_health():
     这里不会被 CPU 任务阻塞。
     """
     running = [t for t in TASKS.values() if t.get("status") == "running"]
-    return {"ok": True, "version": "2.21",      # 【修改 v2.21】时间戳分级/塌缩体检/标签转义/原稿指纹
+    return {"ok": True, "version": "2.22",      # 【修改 v2.22】片末假句号抑制/数字等价对齐/弱收尾切行/导出显示余量
             # 【新增 v2.12-p9】前端据此确认服务端是否已支持编辑态落盘。
             # 静态页会先于服务重启更新，没有这个标记时前端退回只写导出稿。
             "edit_state": True,

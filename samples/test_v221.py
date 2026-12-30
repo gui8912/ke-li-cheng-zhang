@@ -255,7 +255,8 @@ def main():
 
     # health 版本检查
     srv_src = (BASE / "server.py").read_text(encoding="utf-8")
-    ok("服务 health 版本号升至 2.21", '"version": "2.21"' in srv_src)
+    ok("服务 health 版本号 ≥ 2.21",
+       bool(re.search(r'"version":\s*"2\.(?:2[1-9]|[3-9]\d)"', srv_src)))
 
     print(f"\n[v2.21] PASS {PASS} / FAIL {FAIL}")
     return 0 if FAIL == 0 else 1

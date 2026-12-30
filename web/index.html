@@ -1116,7 +1116,12 @@
         </div>
         <div class="hint"><span>全角化只转换中文字符后的标点，98.5% 这类小数点不会被改</span></div>
       </div>
-      <div class="note">字幕 SRT / VTT 不受影响——时间轴必须按条分割。</div>
+      <div class="field">
+        <label>字幕显示余量（只作用于下载 SRT / VTT）</label>
+        <label class="chk"><input type="checkbox" id="expMargin" checked>相邻字幕有 ≥0.16s 间隙时，提前 0.1~0.2s 出、延后 0.1~0.3s 收</label>
+        <div class="hint"><span>只在导出文件时生效，不改编辑底稿 state.cues，相邻字幕绝不重叠</span></div>
+      </div>
+      <div class="note">分段 / 空行 / 标点只作用于 TXT、Markdown 与复制全文；显示余量只作用于 SRT / VTT 下载。</div>
     </div>
     <div class="foot">
       <div class="spacer"></div>
@@ -3269,7 +3274,7 @@ function cmpRender(r){
   if(!r){ box.innerHTML = '<div class="qhint">对比结束但没有拿到结果</div>'; return; }
   const rows = r.rows || [];
   let html = `<div class="qhint" style="margin:6px 0">原文 ${r.chars} 字 · 语气词 ${r.filler_src} 次 · ${r.finished_at || ''}</div>`;
-  const heads = ['模型','耗时','字数','保留','语气词','硬检查','警告','保留原文块'];
+  const heads = ['模型','耗时','字数','保留','语气词','硬检查','警告','保留原文块/字数占比'];
   html += '<table style="width:100%;border-collapse:collapse;font-size:12px"><thead><tr>' +
     heads.map(h => `<th style="text-align:left;border-bottom:1px solid var(--line);padding:6px 4px">${h}</th>`).join('') +
     '</tr></thead><tbody>';
@@ -3281,7 +3286,7 @@ function cmpRender(r){
     html += `<tr><td style="padding:6px 4px">${esc(x.label)}</td><td>${x.elapsed}s</td>` +
       `<td>${x.chars}</td><td>${(x.keep_ratio*100).toFixed(0)}%</td><td>${x.filler}</td>` +
       `<td>${x.hard ? `<span style="color:var(--danger)">${x.hard}</span>` : '0'}</td>` +
-      `<td>${x.warn}</td><td>${x.fallback_chunks}/${x.chunks}</td></tr>`;
+      `<td>${x.warn}</td><td>${x.fallback_chunks}/${x.chunks}${x.fallback_char_ratio ? ` · ${(x.fallback_char_ratio*100).toFixed(1)}%` : ''}</td></tr>`;
   }
   html += '</tbody></table>';
   for(const x of rows){
@@ -4791,7 +4796,7 @@ $('#dlMenu').onclick = e=>{
 
 /* 【新增 v1.6】导出设置：分段方式 / 空行 / 标点，存在本地，下次自动沿用 */
 const EXPORT_KEY = 'asr_export_v1';
-const exportPrefs = { mode:'para', blank:true, punct:'keep' };
+const exportPrefs = { mode:'para', blank:true, punct:'keep', margin:true };
 try{ Object.assign(exportPrefs, JSON.parse(localStorage.getItem(EXPORT_KEY) || '{}')); }catch(e){}
 
 function openExportPrefs(){
@@ -4802,6 +4807,7 @@ function openExportPrefs(){
     el.checked = (el.value === exportPrefs.punct);
   });
   $('#expBlank').checked = !!exportPrefs.blank;
+  $('#expMargin').checked = exportPrefs.margin !== false;
   $('#exportMask').classList.add('show');
 }
 $('#expCancel').onclick = ()=>$('#exportMask').classList.remove('show');
@@ -4814,10 +4820,11 @@ $('#expSave').onclick = ()=>{
   exportPrefs.mode = m ? m.value : 'para';
   exportPrefs.punct = p ? p.value : 'keep';
   exportPrefs.blank = $('#expBlank').checked;
+  exportPrefs.margin = $('#expMargin').checked;
   try{ localStorage.setItem(EXPORT_KEY, JSON.stringify(exportPrefs)); }catch(e){}
   $('#exportMask').classList.remove('show');
   const label = {para:'按句末分段', line:'每句一行', raw:'连成一段'}[exportPrefs.mode];
-  toast(`导出设置已保存：${label}${exportPrefs.blank ? ' · 段间空行' : ''}`);
+  toast(`导出设置已保存：${label}${exportPrefs.blank ? ' · 段间空行' : ''}${exportPrefs.margin ? ' · SRT/VTT 显示余量' : ''}`);
 };
 
 async function downloadAs(kind){
@@ -5512,7 +5519,20 @@ function cutText(text){
       if(p > 1 && p < t.length - 1 && PUNC.includes(t[p])){ cut = p; break; }
     }
   }
-  if(cut < 0) cut = mid;
+  if(cut < 0){
+    // 【v2.22】无标点可切时优先避开「的/了/着/但」弱收尾（借 OneAsr 弱收尾代价思路）
+    const weakTail = '的了着但';
+    let bestP = mid, bestCost = 1e9;
+    for(let d = 0; d < 8; d++){
+      for(const p of [mid - d, mid + d]){
+        if(p > 1 && p < t.length - 1){
+          const cost = (weakTail.includes(t[p]) ? 100 : 0) + d;
+          if(cost < bestCost){ bestCost = cost; bestP = p; }
+        }
+      }
+    }
+    cut = bestP;
+  }
   const skip = PUNC.includes(t[cut]) ? 1 : 0;
   const a = t.slice(0, cut + skip).trim();
   const b = t.slice(cut + skip).trim();

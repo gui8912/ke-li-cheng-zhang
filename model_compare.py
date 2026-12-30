@@ -45,6 +45,7 @@ def row_from(label, src, res, target) -> dict:
             "filler": n, "filler_detail": detail,
             "hard": len(LP.blocking(a)), "warn": len(LP.warnings(a)),
             "fallback_chunks": res.get("fallback_chunks", 0),
+            "fallback_char_ratio": res.get("fallback_char_ratio", 0.0),
             "chunks": res.get("chunks", 0), "backend": res.get("backend", ""),
             "polished": out}
 
