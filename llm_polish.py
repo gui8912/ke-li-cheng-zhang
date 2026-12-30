@@ -18,6 +18,7 @@ PoC 实测（samples/LLM_PoC报告.md），「先规则再 LLM」把结尾
 
 模型缺失、llama-cpp-python 未装、文本过长，一律明确报错，**不伪造结果**。
 """
+import hashlib                 # 【新增 v2.21】原稿指纹（出处核验 stale 判定）
 import os
 import re
 import threading
@@ -105,6 +106,25 @@ SYSTEM = (
 
 # 正文单独成段，与指令彻底分离：模型再糊涂也不会把 system 当正文整理
 PROMPT = "<transcript>\n{text}\n</transcript>"
+
+# 【新增 v2.21】闭合标签转义（借鉴 Trysac/u098-meeting-minutes `_escape`，MIT）：
+# ASR 转录稿偶尔会把模型特殊标记识别成文字（如"斜杠 transcript"被转成真标签），
+# 一旦正文里出现 `</transcript>` 或 `</out>`，外层包裹会被提前闭合，
+# 后面的正文漏到指令区、甚至触发回显误判。只把闭合标签的 `<` 转成 `&lt;`
+# （开标签 `<transcript>` 不会提前结束外层包裹，无需处理），固定 PROMPT 与
+# SYSTEM 一字不改。本仓库无 LICENSE，这里按机制自行实现，不复制对方代码。
+_CLOSE_TAG_RE = re.compile(r"<(?=\s*/\s*(?:transcript|out)\b)", re.I)
+
+# 【新增 v2.21】复述重试是否附失败原因（u098 `_ask` 思路，按本项目适配）。
+# 固定提示词不改，只在重试那一次的用户消息外层附上「上次错在哪」；可用
+# 环境变量 ASR_LLM_RETRY_FEEDBACK=0 关掉，回到原来的同 prompt 原样重试。
+RETRY_WITH_FEEDBACK = (os.environ.get("ASR_LLM_RETRY_FEEDBACK") or "1") \
+    .strip().lower() not in ("0", "false", "off", "no")
+
+
+def escape_transcript(text: str) -> str:
+    """转义正文里可能提前闭合包裹的 </transcript>、</out>（大小写与空格变体）。"""
+    return _CLOSE_TAG_RE.sub("&lt;", text or "")
 
 # 复述提示词的指纹：出现在输出开头即判定这次生成跑偏。
 # 【修改 v2.7】分成强弱两级：像「技术约定」这种词，网课里本身就可能讲到
@@ -502,11 +522,17 @@ def estimate_chunks(text) -> int:
 
 # ---------------------------------------------------------------- 推理
 
-def _polish_chunk(llm, text):
+def _polish_chunk(llm, text, feedback=""):
     # /no_think 只对本地 Qwen3 有意义（默认先输出思考段），云端模型只会
     # 把它当噪声，所以按后端区分
     is_cloud = hasattr(llm, "estimate")
-    user = PROMPT.format(text=text) + ("" if is_cloud else "\n/no_think")
+    user = PROMPT.format(text=escape_transcript(text))
+    # 【新增 v2.21】重试反馈放在 </transcript> 之外、/no_think 之前：
+    # 不污染正文提取区间，也不改固定基础提示词。feedback 文案不含尖括号。
+    if feedback and RETRY_WITH_FEEDBACK:
+        user += (f"\n\n（重试说明：上一次输出{feedback}。这次请只输出本段整理后的"
+                 f"讲稿正文，保留全部信息，不要复述规则、说明或任何标记。）")
+    user += ("" if is_cloud else "\n/no_think")
     # 【修复 v2.5】DeepSeek V4 这类模型会把「思考」也算进 max_tokens：
     # 实测 746 字一块 reasoning 就吃掉 1033 token，2400 的上限会把正文挤断。
     # 云端放宽到 8192；本地 llama.cpp 的 n_ctx=4096，保持原值不动。
@@ -568,9 +594,12 @@ def _polish_with_split(llm, text, depth=0):
     """
     try:
         out = _polish_chunk(llm, text)
-    except EchoOutput:
-        # 复述提示词多为采样偶发，原样重试一次；仍复述就交给上层判定
-        return _polish_chunk(llm, text)
+    except EchoOutput as exc:
+        # 【修改 v2.21】原样重试常常再犯同样的错：附上「上次复述了规则/标签、
+        # 剩多少字」让模型有修正方向（不带旧坏回复，避免把污染当上下文模仿）。
+        # 开关关闭时 feedback=""，与旧版完全一致；仍失败交上层保留原文。
+        fb = f"复述了指令或标签（{exc}）" if RETRY_WITH_FEEDBACK else ""
+        return _polish_chunk(llm, text, feedback=fb)
     except TruncatedOutput:
         if depth >= 2 or len(text) < 240:
             raise
@@ -818,6 +847,39 @@ def coverage(src, out):
 # 这里查"输出句子有没有原文依据"（防增）。
 PROVENANCE_MIN_LEN = 8       # 太短的应答句（"好的。"）不参与核验
 PROVENANCE_UNVERIFIED = 40   # 与原文最佳句相似度低于此值，视为整句无依据
+# 【新增 v2.21】对应原文块窗口半径：定位到最佳句后，在其前后各 3 句组成的
+# 局部原文块里查依据（借鉴 Knuckles92/OpenWhisper 引用核验的「按源块核证」
+# 思路，MIT；本仓库无 LICENSE，仅借鉴机制自行实现）。
+# 取舍：为什么不一刀切只在单句里查？提示词允许跨句合并与调整语序，单句窗口
+# 会把正常的相邻句合并误判成无依据；而整稿全局窗口又太宽，别的段落里同名的
+# 数字会被当成依据。前后各 3 句（最多 7 句）能覆盖跨句合并，又挡住跨段串号。
+PROVENANCE_LOCAL_RADIUS = 3
+
+
+def _source_sha256(src: str) -> str:
+    """原稿指纹：统一 strip 后与 polish() 入口保持一致，避免首尾空白误判过期。"""
+    return hashlib.sha256((src or "").strip().encode("utf-8")).hexdigest()
+
+
+def provenance_is_stale(pv: dict, current_src: str) -> bool:
+    """原稿改动后旧出处核验结果即过期（stale）。旧版无指纹的结果不硬判。"""
+    fp = (pv or {}).get("source_sha256")
+    return bool(fp) and fp != _source_sha256(current_src)
+
+
+def _text_nums_set(text: str) -> set:
+    """数字归一化集合（与 v2.13 全局口径完全一致，供全局与局部窗口共用）。"""
+    prep = _prep_numbers(text or "")
+    nums = set(_norm_num(t) for t in NUM_RE.findall(prep))
+    for m in re.findall(r"[〇零一二三四五六七八九十百千两]{2,}", prep):
+        v = _cn_int(m)
+        if v is not None:
+            nums.add(f"{v:g}")
+    return nums
+
+
+def _text_cls_set(text: str) -> set:
+    return set(_norm_clause(t) for t in CLAUSE_RE.findall(_prep_numbers(text or "")))
 
 
 def provenance(src: str, out: str) -> dict:
@@ -828,34 +890,70 @@ def provenance(src: str, out: str) -> dict:
       在药品监管语境下最危险（"检查了 350 家"被写成"检查了 500 家"），
       归一化后仍对不上就一定是新增，不是写法差异。
     · unverified：**弱信号**。改写幅度大时 3-gram 覆盖率天然偏低，所以阈值
-      压到 40，只抓"整句与原稿几乎无关"的情况，仅作参考，不单独拦采用。
+      压到 40。【v2.21 调整】先在原文找最佳锚点句，再只在「该锚点前后各 3 句
+      组成的对应原文块」里查片段依据（_partial_ratio 底层为 rapidfuzz 或
+      3-gram 覆盖率），避免跨段串号被整稿比对掩盖、跨句合并被单句误伤。
+    · local_added_numbers / local_added_clauses：【v2.21 新增】对已经在局部
+      原文块找到锚点（local_sim >= 40）的句子，核对其数字/条款是否也出现在
+      **该局部原文块**内——防止模型把第 20 段的「500 家」挪用到第 2 段。
+      找不到原文锚点的句子已计入 unverified，不再重复刷局部数字告警。
+    · source_sha256 / stale：原稿 sha256 指纹；当次结果对应当次原稿恒为
+      stale=False，之后原稿一旦修改由 provenance_is_stale() / 前端判过期。
     """
     src_n, out_n = _norm_text(src), _norm_text(out)
-    s_nums = set(_norm_num(t) for t in NUM_RE.findall(_prep_numbers(src)))
-    # 【新增 v2.13】中文数量词兜底：模型把「三百五十家」写成「350家」是
-    # 规则允许的写法变化，不是凭空新增。原文里成串的中文数字先折算成阿拉伯
-    # 加入基准集合，否则正常的数字规范化会被误报成"编造"。
-    # 只收 2 字以上的连续数字串，单字（"两品一械"的"两"）不参与。
-    for m in re.findall(r"[〇零一二三四五六七八九十百千两]{2,}",
-                        _prep_numbers(src)):
-        v = _cn_int(m)
-        if v is not None:
-            s_nums.add(f"{v:g}")
+    s_nums = _text_nums_set(src)
     o_nums = [_norm_num(t) for t in NUM_RE.findall(_prep_numbers(out))]
-    s_cl = set(_norm_clause(t) for t in CLAUSE_RE.findall(_prep_numbers(src)))
+    s_cl = _text_cls_set(src)
     o_cl = [_norm_clause(t) for t in CLAUSE_RE.findall(_prep_numbers(out))]
     added_numbers = [t for t in dict.fromkeys(o_nums) if t not in s_nums]
     added_clauses = [t for t in dict.fromkeys(o_cl) if t not in s_cl]
 
     s_sents = [s.strip() for s in re.split(r"[。！？\n]", src_n)
                if len(s.strip()) >= 6]
+    # 与 s_sents 逐条同下标的原文句（用于在局部窗口里算数字/条款集合）
+    s_raw_pairs = [s.strip() for s in re.split(r"[。！？\n]", src or "")
+                   if len(_norm_text(s).strip()) >= 6]
+    if len(s_raw_pairs) != len(s_sents):
+        s_raw_pairs = s_sents          # 防御极端切分差异：退化为归一化句
     o_sents = [s.strip() for s in re.split(r"[。！？\n]", out_n)
                if len(s.strip()) >= PROVENANCE_MIN_LEN]
+    o_raw_sents = [s.strip() for s in re.split(r"[。！？\n]", out or "")
+                   if len(_norm_text(s).strip()) >= PROVENANCE_MIN_LEN]
+    if len(o_raw_sents) != len(o_sents):
+        o_raw_sents = o_sents
+
     unverified = []
-    for s in o_sents:
-        best = max((_partial_ratio(s, t) for t in s_sents), default=0.0)
-        if best < PROVENANCE_UNVERIFIED:
+    local_nums, local_cls = [], []
+    for idx_o, s in enumerate(o_sents):
+        if not s_sents:
+            best_j, local_sim = -1, 0.0
+        else:
+            scores = [_partial_ratio(s, t) for t in s_sents]
+            best_j = max(range(len(scores)), key=lambda j: scores[j])
+            lo = max(0, best_j - PROVENANCE_LOCAL_RADIUS)
+            hi = min(len(s_sents), best_j + PROVENANCE_LOCAL_RADIUS + 1)
+            local_sim = _partial_ratio(s, "。".join(s_sents[lo:hi]))
+        if best_j < 0 or local_sim < PROVENANCE_UNVERIFIED:
             unverified.append(s[:40])
+            continue
+        # 已锚定在原文局部块：再核对该块内的数字与条款号
+        lo = max(0, best_j - PROVENANCE_LOCAL_RADIUS)
+        hi = min(len(s_sents), best_j + PROVENANCE_LOCAL_RADIUS + 1)
+        raw_block = "。".join(s_raw_pairs[lo:hi])
+        bn, bc = _text_nums_set(raw_block), _text_cls_set(raw_block)
+        for t in dict.fromkeys(_norm_num(x) for x in
+                              NUM_RE.findall(_prep_numbers(o_raw_sents[idx_o]))):
+            # 只核 ≥2 位数或百分比：单字中文「三个」写成「3 个」时「三」不参与
+            # 中文串折算，把一位数放进来会稳定误报；条款号无此问题，全量核。
+            core = t.rstrip("%")
+            if not ("%" in t or len(core) >= 2):
+                continue
+            if t not in bn and t not in local_nums:
+                local_nums.append(t)
+        for t in dict.fromkeys(_norm_clause(x) for x in
+                              CLAUSE_RE.findall(_prep_numbers(o_raw_sents[idx_o]))):
+            if t not in bc and t not in local_cls:
+                local_cls.append(t)
     return {
         "total": len(o_sents),
         "unverified": unverified[:20],
@@ -863,6 +961,12 @@ def provenance(src: str, out: str) -> dict:
         "ratio": round(len(unverified) / max(1, len(o_sents)), 3),
         "added_numbers": added_numbers[:8],
         "added_clauses": added_clauses[:8],
+        # 【新增 v2.21】局部块核对与指纹（均为附加字段，旧前端读取不受影响）
+        "local_added_numbers": local_nums[:8],
+        "local_added_clauses": local_cls[:8],
+        "source_sha256": _source_sha256(src),
+        "source_len": len((src or "").strip()),
+        "stale": False,
     }
 
 
@@ -1027,14 +1131,20 @@ def audit(src, out):
     # 不能像 v2.8 之前那样把「采用」按钮重新变灰。
     pv = provenance(src, out)
     facts = pv["added_numbers"] + pv["added_clauses"]
+    # 【v2.21】局部原文块里查不到的数字/条款（跨段挪用）也提示复核，仍 hard=False
+    local_facts = (pv.get("local_added_numbers", []) + pv.get("local_added_clauses", []))
+    local_only = [t for t in local_facts if t not in facts]
     weak = pv["ratio"] > 0.15 and pv["total"] >= 5
+    fail = bool(facts or local_only or weak)
     bits = []
     if facts:
         bits.append("疑似新增：" + "、".join(facts[:5]))
+    if local_only:
+        bits.append("对应原文段未见：" + "、".join(local_only[:5]))
     if weak:
         bits.append(f"{pv['unverified_count']}/{pv['total']} 句找不到原文依据")
     res["出处核验（防新增）"] = _item(
-        not (facts or weak), "warn" if (facts or weak) else "info",
+        not fail, "warn" if fail else "info",
         "；".join(bits) if bits else
         f"{pv['total']} 句均有原文依据，无新增数字/条款号",
         hard=False)

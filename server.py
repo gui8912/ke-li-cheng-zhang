@@ -2012,7 +2012,7 @@ def api_health():
     这里不会被 CPU 任务阻塞。
     """
     running = [t for t in TASKS.values() if t.get("status") == "running"]
-    return {"ok": True, "version": "2.20",      # 【修改 v2.20】算力自适应 / 显卡异常自动回退 CPU
+    return {"ok": True, "version": "2.21",      # 【修改 v2.21】时间戳分级/塌缩体检/标签转义/原稿指纹
             # 【新增 v2.12-p9】前端据此确认服务端是否已支持编辑态落盘。
             # 静态页会先于服务重启更新，没有这个标记时前端退回只写导出稿。
             "edit_state": True,

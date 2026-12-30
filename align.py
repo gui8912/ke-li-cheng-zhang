@@ -119,30 +119,92 @@ def _mark_gap_outliers(rows: list):
 
 
 def _clean_ts(rows) -> list:
-    """modified(v1.2): 校验并规范化字级时间戳，坏项用上一字末尾占位。
+    """modified(v1.2 / v2.21): 校验并规范化字级时间戳，保证字序与单调性。
 
-    <stem>.json 是磁盘上的外部文件，可能被手工改坏或来自旧版本；原来直接
-    ts[a][0]，遇到 None / 字符串 / 单元素数组会抛 TypeError（HTTP 500），
-    或算出 end < start 的倒挂时间轴。占位而不是丢弃，保证「一字一戳」的
-    下标关系不被破坏。
+    <stem>.json 是磁盘上的外部文件，可能被手工改坏或来自旧版本。
+    【v2.21】统一委托 transcribe.normalize_timestamps 做「结构损坏 / 倒挂 /
+    起点倒退 / 越界」分级：坏项用前后合法锚点插值补齐，不再把所有坏项简单
+    堆成 `last_end` 点戳（那会人为制造零时长字扎堆，触发对齐塌缩假象），
+    也不再对 end < start 交换数值掩盖倒挂。仍返回等长 [[a, b], ...]。
     """
-    out, last_end = [], 0.0
-    for t in rows or []:
-        a = b = None
+    return T.normalize_timestamps(rows)[0]
+
+
+# ---------------------------------------------------------------- 【新增 v2.21】
+# 对齐/时间轴塌缩体检（借鉴 meizhong986/WhisperJAV alignment_sentinel 的五信号
+# 思路，MIT；本仓库无 LICENSE，仅参考机制自行实现）。
+# 阈值按中文校准：日语助词天然短促（正常零时长 12~24%），中文单字正常 200~350ms，
+# 字级零时长通常 <5%；但整段对齐器失配塌缩时会出现 (0,0) 扎堆、零时长成片、
+# 大量字被压进零点几秒。所有信号**只提示，不改文字、不改时间轴**。
+COLLAPSE_CPS = 50.0             # 字幕行每秒字数超过此值视为异常压缩
+COLLAPSE_SPAN_SEC = 0.5         # ≥5 字的句子时长不足此值视为异常压缩
+COLLAPSE_MIN_CUES = 20          # 字幕样本少于此条数不做全局塌缩判定（防小样本误报）
+COLLAPSE_MIN_CHARS_TS = 200     # 字级样本少于此字数不做全局字级塌缩判定
+COLLAPSE_ZERO_PAIR_MAX = 0.10   # (0,0) 字戳占比上限（WhisperJAV 同为 0.10）
+COLLAPSE_ZERO_DUR_MAX = 0.30    # 零/负时长字占比上限（中文校准：30% 远高于正常 <5%）
+COLLAPSE_HIGH_CPS_MAX = 0.10    # CPS > 50 的字幕行占比上限
+COLLAPSE_SHORT_SPAN_MAX = 0.15  # ≥5 字且 span < 0.5s 的字幕行占比上限
+
+
+def collapse_health(ts_raw: list, cues: list = None) -> dict:
+    """计算时间轴塌缩指标并返回是否疑似塌缩与中文原因（纯只读评估）。
+
+    字级指标用**未净化的原始** ts_raw 计算（净化后的占位会改变坏戳分布），
+    字幕级指标在 cues 上计算。任一超阈值即 collapsed=True，附具体百分比。
+    """
+    valid = []
+    total = 0
+    for t in ts_raw or []:
+        total += 1
         if isinstance(t, (list, tuple)) and len(t) >= 2:
             try:
                 a, b = float(t[0]), float(t[1])
-            except (TypeError, ValueError):
-                a = b = None
-        if (a is None or b is None
-                or not (math.isfinite(a) and math.isfinite(b))
-                or a < 0 or b < 0):
-            a = b = last_end
-        if b < a:
-            a, b = b, a
-        out.append([a, b])
-        last_end = b
-    return out
+                if math.isfinite(a) and math.isfinite(b):
+                    valid.append((a, b))
+                    continue
+            except (TypeError, ValueError, OverflowError):
+                pass
+    zp = sum(1 for a, b in valid if a == 0 and b == 0)
+    zd = sum(1 for a, b in valid if b <= a)
+    zero_pair_ratio = round(zp / max(1, total), 4)
+    zero_dur_ratio = round(zd / max(1, len(valid)), 4)
+
+    n_cues = len(cues or [])
+    high_cps_n = short_span_n = 0
+    for c in (cues or []):
+        dur = max(0.0, float(c.get("end") or 0) - float(c.get("start") or 0))
+        n = max(1, len(_eff(str(c.get("text") or ""))))
+        cps = n / max(dur, 0.001)
+        if cps > COLLAPSE_CPS:
+            high_cps_n += 1
+        if n >= 5 and dur < COLLAPSE_SPAN_SEC:
+            short_span_n += 1
+    high_cps_ratio = round(high_cps_n / max(1, n_cues), 4)
+    short_span_ratio = round(short_span_n / max(1, n_cues), 4)
+
+    signals = []
+    if total >= COLLAPSE_MIN_CHARS_TS and zero_pair_ratio > COLLAPSE_ZERO_PAIR_MAX:
+        signals.append(f"起点为 (0,0) 的字戳占 {zero_pair_ratio * 100:.1f}%"
+                       f"（上限 {COLLAPSE_ZERO_PAIR_MAX * 100:.0f}%），像对齐器塌在片头")
+    if total >= COLLAPSE_MIN_CHARS_TS and zero_dur_ratio > COLLAPSE_ZERO_DUR_MAX:
+        signals.append(f"零/负时长字戳占 {zero_dur_ratio * 100:.1f}%"
+                       f"（上限 {COLLAPSE_ZERO_DUR_MAX * 100:.0f}%），时间轴疑似压扁")
+    if n_cues >= COLLAPSE_MIN_CUES and high_cps_ratio > COLLAPSE_HIGH_CPS_MAX:
+        signals.append(f"每秒字数超过 {COLLAPSE_CPS:.0f} 的字幕占 {high_cps_ratio * 100:.1f}%"
+                       f"（上限 {COLLAPSE_HIGH_CPS_MAX * 100:.0f}%）")
+    if n_cues >= COLLAPSE_MIN_CUES and short_span_ratio > COLLAPSE_SHORT_SPAN_MAX:
+        signals.append(f"{COLLAPSE_SPAN_SEC:.1f} 秒内塞入 ≥5 字的字幕占 {short_span_ratio * 100:.1f}%"
+                       f"（上限 {COLLAPSE_SHORT_SPAN_MAX * 100:.0f}%）")
+    return {
+        "collapsed": bool(signals),
+        "signals": signals,
+        "zero_pair_ratio": zero_pair_ratio,
+        "zero_dur_ratio": zero_dur_ratio,
+        "high_cps_ratio": high_cps_ratio,
+        "short_span_ratio": short_span_ratio,
+        "ts_total": total,
+        "cues_total": n_cues,
+    }
 
 
 def _eff(s: str) -> str:
@@ -379,6 +441,17 @@ def align(script: str, asr_text: str, timestamps: list) -> dict:
                 f"{str(f['text']).replace('|', chr(92) + '|')[:40]} |")
     else:
         rep.append("全部 HIGH，没有需要人工确认的行。")
+
+    # 【新增 v2.21】时间轴健康分级报告与塌缩体检：只附加提示，绝不回改上面的
+    # 任何 start/end 或文字（遵守字幕轨与「只提示」红线）。
+    _, ts_report = T.normalize_timestamps(timestamps)
+    collapse = collapse_health(timestamps, cues)
+    if ts_report["alignment_error"] or collapse["signals"]:
+        rep += ["", "## 时间轴体检提示（只提示，未改文字与时间）", ""]
+        if ts_report["alignment_error"]:
+            rep.append(f"- 原始时间戳分级：{ts_report['alignment_error']}")
+        for s in collapse["signals"]:
+            rep.append(f"- 塌缩信号：{s}")
     return {
         "cues": cues,
         "sentences": [
@@ -397,4 +470,7 @@ def align(script: str, asr_text: str, timestamps: list) -> dict:
         "bands": bands,
         "flagged": flagged,
         "report": "\n".join(rep),
+        # 【新增 v2.21】原始时间戳分级与塌缩体检（只提示用）
+        "ts_report": ts_report,
+        "collapse": collapse,
     }

@@ -13,6 +13,7 @@
 
 import argparse
 import json
+import math                      # 【新增 v2.21】时间戳有限性校验（NaN/Inf）
 import os
 import re
 import subprocess
@@ -193,15 +194,162 @@ def count_effective(text: str) -> int:
     return sum(1 for c in text if c not in PUNCT)
 
 
-def align_sentences(text: str, ts: list) -> list:
+# 【新增 v2.21】时间戳「结构损坏 vs 越界」分级（借鉴 chosenecho/qwen3-asr-server
+# `primary_result` 的校验契约 previous <= a <= b 与 `long_audio.py` 的越界降级：
+# 保留文字、坏戳不硬塞假时间，另写 alignment_error；MIT，本仓库无 LICENSE，
+# 仅参考机制自行实现）。
+# 容差 80ms：ForcedAligner 的帧步长与浮点换算常有几毫秒误差，末字略超片尾在
+# 容差内夹回即可；超出容差的越界戳若原样保留会把后续字幕整段推后，必须降级。
+TS_END_TOLERANCE_MS = 80
+
+
+def _ts_num(v) -> float:
+    """严格数值校验：拒绝 bool、字符串、None、NaN/Inf，兼容 numpy 标量。"""
+    if v is None or isinstance(v, (bool, str, bytes)):
+        raise ValueError("not numeric")
+    f = float(v)
+    if not math.isfinite(f):
+        raise ValueError("not finite")
+    return f
+
+
+def normalize_timestamps(ts: list, duration_ms=None,
+                         tolerance_ms: int = TS_END_TOLERANCE_MS) -> tuple:
+    """字级时间戳分级校验与兜底，返回 (clean_ts, report)。
+
+    分四类计数（互不混为一谈，方便判断是模型坏了还是音频切片边界问题）：
+      broken        结构损坏：非数组 / 长度不足 2 / bool / 字符串 / NaN / Inf
+      reversed      起止倒挂：end < start（不再像旧版那样交换 a,b 掩盖问题）
+      non_monotonic 起点倒退：本字 start < 前一合法字 start
+      out_of_range  越界：负数超容差，或超出 duration_ms + tolerance_ms
+      clamped       容差内轻微越界：直接夹回 [0, duration_ms]，不算坏戳
+
+    兜底原则：
+      · 文字一个不动（本函数只处理时间戳数组，下标与字数关系不变）；
+      · 坏戳位置用前后最近合法锚点插值（首尾坏段用邻近锚点点戳），最后统一
+        保证 previous_end <= a <= b 单调非降，绝不产生倒挂字幕；
+      · report['alignment_error'] 只在真发生坏戳降级（repaired > 0）时非空。
+    """
+    try:
+        rows = [] if ts is None or isinstance(ts, (str, bytes, dict)) else list(ts)
+    except TypeError:
+        rows = []
+    total = len(rows)
+    dur = float(duration_ms) if (duration_ms is not None and float(duration_ms) > 0) else None
+    tol = float(tolerance_ms)
+    n_broken = n_rev = n_mono = n_oor = n_clamp = 0
+    vals = [None] * total
+    prev_a = None
+    for i, t in enumerate(rows):
+        a = b = None
+        bad_kind = ""
+        if not isinstance(t, (list, tuple)) or len(t) < 2:
+            bad_kind = "broken"
+        else:
+            try:
+                a, b = _ts_num(t[0]), _ts_num(t[1])
+            except (TypeError, ValueError, OverflowError):
+                bad_kind = "broken"
+        if not bad_kind and b < a:
+            bad_kind = "reversed"
+        if not bad_kind:
+            # 先判是否明显越界；容差内轻微越界夹回合法区间
+            oor = (a < -tol) or (dur is not None and (a > dur + tol or b > dur + tol))
+            if oor:
+                bad_kind = "out_of_range"
+            else:
+                ca = min(max(a, 0.0), dur) if dur is not None else max(a, 0.0)
+                cb = min(max(b, ca), dur) if dur is not None else max(b, ca)
+                if (ca, cb) != (a, b):
+                    n_clamp += 1
+                a, b = ca, cb
+                if prev_a is not None and a < prev_a - 1e-6:
+                    bad_kind = "non_monotonic"
+        if bad_kind:
+            if bad_kind == "broken":
+                n_broken += 1
+            elif bad_kind == "reversed":
+                n_rev += 1
+            elif bad_kind == "non_monotonic":
+                n_mono += 1
+            else:
+                n_oor += 1
+            continue
+        vals[i] = [a, b]
+        prev_a = a
+
+    repaired = total - sum(1 for v in vals if v is not None)
+    # 逐段用前后合法锚点补齐 None 位置
+    i = 0
+    while i < total:
+        if vals[i] is not None:
+            i += 1
+            continue
+        j = i
+        while j < total and vals[j] is None:
+            j += 1
+        left_b = vals[i - 1][1] if i > 0 else None
+        right_a = vals[j][0] if j < total else None
+        m = j - i
+        for k in range(m):
+            idx = i + k
+            if left_b is not None and right_a is not None and right_a > left_b:
+                step = (right_a - left_b) / (m + 1)
+                sa = left_b + step * (k + 1)
+                sb = min(right_a, sa + step * 0.8)
+                vals[idx] = [sa, sb]
+            elif left_b is not None:
+                vals[idx] = [left_b, left_b]
+            elif right_a is not None:
+                vals[idx] = [right_a, right_a]
+            else:
+                vals[idx] = [0.0, 0.0]
+        i = j
+
+    # 契约：起点非降（previous_start <= a）且 b >= a；不强行把 a 抬到前一字 end，
+    # 避免外部源合法的字尾轻微重叠被改写（真实 Qwen3/FunASR 数据本来零重叠，
+    # 两种口径下均逐字节不变，万字课实测复核）。
+    out, prev_start = [], None
+    for a, b in vals:
+        if prev_start is not None and a < prev_start:
+            a = prev_start
+        b = max(b, a)
+        ia, ib = int(round(a)), int(round(b))
+        if ib < ia:
+            ib = ia
+        out.append([ia, ib])
+        prev_start = a
+
+    parts = []
+    if n_broken:
+        parts.append(f"结构损坏 {n_broken} 处")
+    if n_rev:
+        parts.append(f"起止倒挂 {n_rev} 处")
+    if n_mono:
+        parts.append(f"起点倒退 {n_mono} 处")
+    if n_oor:
+        parts.append(f"时间越界 {n_oor} 处")
+    alignment_error = ("；".join(parts) + "，已保留全部文字并用邻近合法时间补齐") if parts else ""
+    report = {
+        "total": total, "repaired": repaired, "broken": n_broken,
+        "reversed": n_rev, "non_monotonic": n_mono, "out_of_range": n_oor,
+        "clamped": n_clamp, "alignment_error": alignment_error,
+    }
+    return out, report
+
+
+def align_sentences(text: str, ts: list, duration_ms=None) -> list:
     """把整段文本按句末标点切片，用字级时间戳给每句赋起止时间。
 
     FunASR 的 timestamp 是逐字的 [[start_ms, end_ms], ...]，只对应非标点字符。
+    【v2.21】进入切句前先经 normalize_timestamps 净化，脏时间戳不再让切句
+    抛 TypeError 或产出倒挂字幕。
     """
     if not text:
         return []
     if not ts:
         return [{"text": text.strip(), "start": 0, "end": 0}]
+    ts, _ = normalize_timestamps(ts, duration_ms=duration_ms)
 
     parts = re.split(r"(?<=[%s])" % re.escape(SENT_END), text)
     out, idx = [], 0
@@ -338,19 +486,25 @@ def _cache_payload(text: str, ts: list, sentences: list) -> dict:
         except (TypeError, ValueError, IndexError):
             return [0, 0]
 
-    out_ts = [pair(x) for x in (ts or [])]
+    # 【修改 v2.21】先分级净化再转 int：旧 pair() 遇坏项直接写 [0,0]，
+    # 会在片头制造一堆 0 秒时间戳（正是对齐塌缩的典型诱因）。
+    clean_ts, ts_rep = normalize_timestamps(ts)
+    out_ts = [pair(x) for x in clean_ts]
     out_sents = []
     for s in (sentences or []):
         if not isinstance(s, dict):
             continue
         try:
+            st, et = int(s.get("start") or 0), int(s.get("end") or 0)
+            if st < 0 or et < st:
+                continue
             out_sents.append({"text": str(s.get("text") or ""),
-                              "start": int(s.get("start") or 0),
-                              "end": int(s.get("end") or 0)})
+                              "start": st, "end": et})
         except (TypeError, ValueError):
             continue
     return {"text": str(text or ""), "timestamp": out_ts,
-            "sentence_info": out_sents, "sents": out_sents}
+            "sentence_info": out_sents, "sents": out_sents,
+            "ts_report": ts_rep}
 
 
 def _publish_slice(on_slice, i: int, total: int, sentences: list):
@@ -612,9 +766,9 @@ def _run_funasr_parallel(wav: Path, model, gen: dict, log, progress,
             sents.append(s)
         # 【新增 v2.12-p10】没有 sentence_info 时用字级时间戳分句。
         # 实测 Paraformer 默认配置只返回 timestamp，不补这一步整片都不会推送。
+        ts_clean_rel, _ = normalize_timestamps(d.get("timestamp") or [])
+        ts_abs = [[a + off_ms, b + off_ms] for a, b in ts_clean_rel]
         if not sents and d.get("timestamp"):
-            ts_abs = [[int(a) + off_ms, int(b) + off_ms]
-                      for a, b in d["timestamp"]]
             sents = align_sentences(str(d.get("text") or ""), ts_abs)
         with lock:
             done[0] += 1
@@ -622,11 +776,7 @@ def _run_funasr_parallel(wav: Path, model, gen: dict, log, progress,
             _emit(progress, 12 + 78 * done[0] / total, f"识别 {done[0]}/{total}")
         # 【新增 v2.12-p10】这一片识别完就推给实时预览（时间戳已是绝对毫秒）
         _publish_slice(on_slice, i, total, sents)
-        payload = _cache_payload(
-            d.get("text"),
-            [[int(a) + off_ms, int(b) + off_ms]
-             for a, b in (d.get("timestamp") or [])],
-            sents)
+        payload = _cache_payload(d.get("text"), ts_abs, sents)
         # 【新增 v2.14】逐片原子落盘：进程被强杀也只丢「正在跑的那一小片」。
         if cache is not None:
             cache.note(False)
@@ -882,8 +1032,16 @@ def _run_qwen3(wav: Path, cfg: dict, device: str, language: str, log, progress=N
         text = ((getattr(r, "text", "") or "") if r else "").strip()
         stamps = (getattr(r, "time_stamps", None) or []) if r else []
         off_ms = int(round(offset * 1000))
-        ts_ms = [[int(t.start_time * 1000) + off_ms,
-                  int(t.end_time * 1000) + off_ms] for t in stamps]
+        # 【修改 v2.21】先在「片内相对时间」上按本片真实时长做越界分级：
+        # 模型幻觉出远超片长的结束时间（如 170s 的片给出 999s 的字戳）会在
+        # 加 off_ms 后污染整课时间轴，这里先降级补齐再加片偏移，并记日志。
+        dur_ms = int(round(len(chunk) / 16000 * 1000))
+        ts_rel, ts_rep = normalize_timestamps(
+            [[t.start_time * 1000, t.end_time * 1000] for t in stamps],
+            duration_ms=dur_ms)
+        ts_ms = [[a + off_ms, b + off_ms] for a, b in ts_rel]
+        if ts_rep["alignment_error"]:
+            log(f"第 {i + 1}/{total} 片时间戳分级处理：{ts_rep['alignment_error']}")
         # 【新增 v2.12-p10】用本片的字级时间戳就地分句，推给实时预览。
         # 与最终 write_outputs 的唯一差别在切片边界（整段拼接可能跨片合并句子），
         # 预览先给更细的粒度，完成后由成稿统一替换。
@@ -991,16 +1149,40 @@ def get_model(cfg: dict, device: str):
 def write_outputs(item: dict, stem: str, outdir: Path, meta: dict) -> dict:
     text = (item.get("text") or "").strip()
 
-    # 优先用 sentence_info（挂了说话人分离时才有），否则靠字级 timestamp 对齐
+    # 【新增 v2.21】字级时间戳统一先分级净化（结构损坏 / 倒挂 / 倒退 / 越界），
+    # 坏戳不再直接流进 sentence_info、SRT 或供文稿对齐复用的 json。
+    dur_ms = meta.get("duration_ms")
+    clean_ts, ts_report = normalize_timestamps(
+        item.get("timestamp") or [], duration_ms=dur_ms)
+    # 优先用 sentence_info（挂了说话人分离时才有）；仅当其时间戳全部合法时采用，
+    # 只要有一句坏时间戳就整体回退到净化后的字级时间戳分句，既不丢句也不倒挂。
     sents = item.get("sentence_info")
+    use_sents = False
     if sents:
+        use_sents = True
+        for s in sents:
+            try:
+                st, et = _ts_num(s.get("start")), _ts_num(s.get("end"))
+                if st < 0 or et < st:
+                    use_sents = False
+                    break
+            except (TypeError, ValueError, OverflowError):
+                use_sents = False
+                break
+    if use_sents:
         sentences = [{"text": (s.get("text") or "").strip(),
-                      "start": s.get("start", 0),
-                      "end": s.get("end", 0)} for s in sents]
+                      "start": int(s.get("start", 0)),
+                      "end": int(s.get("end", 0))} for s in sents]
     else:
-        sentences = align_sentences(text, item.get("timestamp") or [])
+        sentences = align_sentences(text, clean_ts, duration_ms=dur_ms)
     if not sentences:
         sentences = [{"text": text, "start": 0, "end": 0}]
+    if not use_sents and sents and ts_report.get("alignment_error"):
+        ts_report["alignment_error"] += "；sentence_info 含非法时间，已按字级时间重排"
+    meta = dict(meta or {})
+    if ts_report.get("alignment_error"):
+        # 借鉴 chosenecho：保留 text，另写 alignment_error 供界面/排查定位
+        meta["alignment_error"] = ts_report["alignment_error"]
 
     raw_txt = outdir / f"{stem}.raw.txt"
     raw_txt.write_text("\n".join(s["text"] for s in sentences), encoding="utf-8")
@@ -1014,7 +1196,7 @@ def write_outputs(item: dict, stem: str, outdir: Path, meta: dict) -> dict:
 
     # modified: 落盘字级时间戳，文稿对齐（align.py）直接复用，不必重跑模型
     payload = {"meta": meta, "text": text, "sentences": sentences,
-               "timestamps": item.get("timestamp") or []}
+               "timestamps": clean_ts, "timestamp_report": ts_report}
     # modified(v1.2): 原子写。这个 json 同时是 unique_stem 去重和文稿对齐的
     # 依据，半截文件会让两者悄悄退化（误覆盖旧产物 / 对齐报「没时间戳」）。
     meta_path = outdir / f"{stem}.json"
@@ -1024,7 +1206,8 @@ def write_outputs(item: dict, stem: str, outdir: Path, meta: dict) -> dict:
     os.replace(tmp, meta_path)
 
     return {"cues": len(cues), "chars": len(text),
-            "srt": raw_srt, "txt": raw_txt, "json": outdir / f"{stem}.json"}
+            "srt": raw_srt, "txt": raw_txt, "json": outdir / f"{stem}.json",
+            "timestamp_report": ts_report}
 
 
 # ────────────────────────── 主流程 ──────────────────────────
@@ -1133,8 +1316,20 @@ def run_pipeline(src: Path, model_key: str = "paraformer", do_clean: bool = True
         "hotwords": len(hotword.split()) // 2 if hotword else 0,
         "provider": prov.id,                 # 【新增 v1.3】
     }
+    # 【新增 v2.21】记录音频真实时长（毫秒），供时间戳越界分级使用
+    try:
+        import wave as _w
+        with _w.open(str(wav), "rb") as _wf:
+            if _wf.getframerate() > 0:
+                meta["duration_ms"] = int(round(
+                    _wf.getnframes() * 1000.0 / _wf.getframerate()))
+    except Exception:
+        pass
     _emit(progress, 92, "写入字幕")
     out = write_outputs(item, stem, outdir, meta)
+    if (out.get("timestamp_report") or {}).get("alignment_error"):
+        log("时间戳分级提示：" + out["timestamp_report"]["alignment_error"]
+            + "（字幕文字未删改）")
 
     # 【新增 v1.3】双轨产物落盘。本地源也写一份（讲稿轨为空），前端逻辑统一。
     if tracks is None:
