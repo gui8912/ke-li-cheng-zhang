@@ -82,12 +82,15 @@ def run_with(model, wav: Path, window=None):
         T.QWEN3_WINDOW_SEC = window
     logs = []
     cfg = {"model": "FAKE/Model", "aligner": "FAKE/Aligner", "dtype": "float32"}
-    T._QWEN3_CACHE[cfg["model"]] = model
+    # 【修复 v2.23】v2.20 起模型缓存键改为 (model, device) 元组（显卡回退时
+    # 不能复用坏实例），本测试仍按旧的字符串键塞假模型，导致 _run_qwen3 取不到、
+    # 转去 from_pretrained("FAKE/Model") 联网加载而失败。同步成元组键，恢复守护。
+    T._QWEN3_CACHE[(cfg["model"], "cpu")] = model
     try:
         return T._run_qwen3(wav, cfg, "cpu", "Chinese", logs.append), logs
     finally:
         T.QWEN3_WINDOW_SEC = old
-        T._QWEN3_CACHE.pop(cfg["model"], None)
+        T._QWEN3_CACHE.pop((cfg["model"], "cpu"), None)
 
 
 def chunk_logs(logs):

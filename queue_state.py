@@ -21,10 +21,16 @@ import json
 import os
 import queue
 import threading
+import time
+import uuid
 from pathlib import Path
 
 BASE = Path(__file__).resolve().parent
 CONFIG = BASE / "config" / "queue.json"
+
+# 【修复 v2.23】保存串行化：Gate.wait 的 worker 线程与 /api/queue 的请求线程
+# 会并发 save()，读-改-写与临时文件替换都必须串行，否则互相覆盖。
+_SAVE_LOCK = threading.Lock()
 
 DEFAULTS = {
     "paused": False,
@@ -36,6 +42,49 @@ DEFAULTS = {
 }
 
 
+def _coerce(st: dict) -> dict:
+    """【修复 v2.23】按字段类型净化配置值，坏值回落默认，绝不抛异常。
+
+    旧 load() 只过滤键、不校验值类型：config/queue.json 一旦被外部编辑坏
+    （或同步盘同步到半截），start_at="abc" 会让 server.py 启动期的 float()
+    直接崩溃、服务起不来；auto_retry / watch_interval 非数字会让 /api/queue
+    的 int() 抛 500、_watch_loop 的 sleep 行（在 try 外）抛错使监控线程静默死亡。
+    这里在唯一入口把类型兜住，所有下游消费方拿到的都是合法值。
+    """
+    def _num(key, cast, lo=None, hi=None):
+        v = st.get(key)
+        if v is None or isinstance(v, bool):
+            return DEFAULTS[key]
+        try:
+            n = cast(v)
+        except (TypeError, ValueError):
+            return DEFAULTS[key]
+        if isinstance(n, float) and not (n == n and abs(n) != float("inf")):
+            return DEFAULTS[key]          # NaN / Inf
+        if lo is not None:
+            n = max(lo, n)
+        if hi is not None:
+            n = min(hi, n)
+        return n
+
+    st["paused"] = bool(st.get("paused"))
+    st["watch"] = bool(st.get("watch"))
+    st["skip_done"] = bool(st.get("skip_done"))
+    # start_at：None 或有限时间戳；非法一律当「未设定时」
+    at = st.get("start_at")
+    if at is None or isinstance(at, bool) or at == "":
+        st["start_at"] = None
+    else:
+        try:
+            f = float(at)
+            st["start_at"] = f if (f == f and abs(f) != float("inf")) else None
+        except (TypeError, ValueError):
+            st["start_at"] = None
+    st["auto_retry"] = _num("auto_retry", int, 0, 5)
+    st["watch_interval"] = _num("watch_interval", int, 10, 3600)
+    return st
+
+
 def load():
     st = dict(DEFAULTS)
     try:
@@ -45,14 +94,33 @@ def load():
                 st.update({k: v for k, v in raw.items() if k in DEFAULTS})
     except Exception:
         pass
-    return st
+    return _coerce(st)
 
 
 def save(st):
+    """【修复 v2.23】原子写：uuid 临时名 + 串行锁 + PermissionError 重试。
+
+    旧实现用固定 `queue.<pid>.tmp`：同进程多线程并发 save 时共用一个临时名，
+    后一个 os.replace 时源文件已被前一个搬走 → FileNotFoundError，与 v1.8/v1.9
+    已修的 server._atomic_write / _persist 同类根因。这里对齐项目既有标准。
+    """
     CONFIG.parent.mkdir(parents=True, exist_ok=True)
-    tmp = CONFIG.with_name(f"queue.{os.getpid()}.tmp")
-    tmp.write_text(json.dumps(st, ensure_ascii=False, indent=2), encoding="utf-8")
-    os.replace(tmp, CONFIG)
+    tmp = CONFIG.with_name(f"{CONFIG.name}.{uuid.uuid4().hex[:8]}.tmp")
+    with _SAVE_LOCK:
+        try:
+            tmp.write_text(json.dumps(st, ensure_ascii=False, indent=2),
+                           encoding="utf-8")
+            for attempt in range(3):
+                try:
+                    os.replace(tmp, CONFIG)
+                    break
+                except PermissionError:
+                    if attempt == 2:
+                        raise
+                    time.sleep(0.05)
+        except OSError:
+            tmp.unlink(missing_ok=True)
+            raise
     return st
 
 

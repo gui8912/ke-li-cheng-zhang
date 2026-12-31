@@ -149,8 +149,22 @@ class SliceCache:
         p = self._slice_path(i)
         tmp = p.with_name(f"{p.stem}.{uuid.uuid4().hex[:8]}.tmp")
         with self._lock:
-            tmp.write_text(json.dumps(d, ensure_ascii=False), encoding="utf-8")
-            os.replace(tmp, p)
+            try:
+                tmp.write_text(json.dumps(d, ensure_ascii=False), encoding="utf-8")
+                # 【修复 v2.23】Windows 瞬时占用重试，对齐 server._atomic_write /
+                # edit_state 标准；旧实现 os.replace 撞 PermissionError 直接抛，
+                # 会让这一片识别结果丢失、续跑时重跑。
+                for attempt in range(3):
+                    try:
+                        os.replace(tmp, p)
+                        break
+                    except PermissionError:
+                        if attempt == 2:
+                            raise
+                        time.sleep(0.05)
+            except OSError:
+                tmp.unlink(missing_ok=True)
+                raise
 
     def note(self, hit: bool):
         with self._lock:
@@ -269,7 +283,15 @@ def list_caches(root: Path = ROOT) -> list:
     out = []
     if not root.exists():
         return out
-    for d in sorted(root.iterdir(), key=lambda x: x.stat().st_mtime, reverse=True):
+    # 【修复 v2.23】排序键里直接 x.stat()：并发清理（prune / 用户删目录）时
+    # stat 抛 OSError 会让 /api/slices 整个 500。先安全取 mtime 再排序。
+    entries = []
+    for d in root.iterdir():
+        try:
+            entries.append((d.stat().st_mtime, d))
+        except OSError:
+            continue
+    for mtime, d in sorted(entries, key=lambda x: x[0], reverse=True):
         mp = d / "_meta.json"
         if not d.is_dir() or not mp.exists():
             continue
@@ -281,5 +303,5 @@ def list_caches(root: Path = ROOT) -> list:
                     "model": m.get("model") or "", "done": len(list(d.glob("p*.json"))),
                     "total": m.get("total") or 0,
                     "complete": bool(m.get("complete")),
-                    "updated": round(d.stat().st_mtime, 1)})
+                    "updated": round(mtime, 1)})
     return out

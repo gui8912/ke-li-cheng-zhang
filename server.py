@@ -486,6 +486,11 @@ def _load_jobs():
             continue
         d["result"] = None
         d["live"] = None      # 【新增 v2.12-p10】实时预览只存内存，重启即弃
+        # 【修复 v2.23】补齐 logs 列表：手改 / 旧版 / 半截 job 文件可能缺 logs 键，
+        # _worker 的 log() 与重试路径直接 task["logs"].append 会抛 KeyError，
+        # 把本可跑的任务变成莫名报错。
+        if not isinstance(d.get("logs"), list):
+            d["logs"] = []
         st = d.get("status")
         # 【修复 v2.7】先登记再落盘。原来 running 分支先调 _persist(tid)，
         # 而 _persist 从 TASKS 取任务——此时还没登记，直接 return，
@@ -667,7 +672,7 @@ def _worker(task_id: str):
 
     log_last = [0.0]        # 上一次日志落盘的时间（单调时钟）
     def log(msg):
-        task["logs"].append(str(msg))
+        task.setdefault("logs", []).append(str(msg))   # 【修复 v2.23】缺 logs 键也不 KeyError
         if len(task["logs"]) > 200:
             task["logs"] = task["logs"][-200:]
         # modified(v1.8):日志落盘节流到 1 秒一次。原来每来一行日志就整份
@@ -813,7 +818,15 @@ def _write_batch_report():
 
 def _queue_loop():
     while True:
-        QGATE.wait()                  # 暂停 / 定时开始都在这里拦
+        # 【修复 v2.23】闸门异常不让队列线程静默死亡（v1.2「worker 必须长活」不变量）。
+        # 配置类型已在 QS.load 兜底、save 已加重试，这里再兜一层不可预见的 OSError，
+        # 睡 1s 重试而不是抛出去让整个串行队列停摆。
+        try:
+            QGATE.wait()              # 暂停 / 定时开始都在这里拦
+        except Exception as exc:
+            print(f"[queue] 闸门异常，1s 后重试：{exc}", flush=True)
+            time.sleep(1.0)
+            continue
         try:
             tid = JOB_Q.get(timeout=0.2)
         except queue.Empty:
@@ -931,15 +944,27 @@ def _link_one(raw):
     info = {"name": safe, "path": str(dst), "kind": media_type_of(safe)}
     UPLOADS[fid] = info
     _prune(UPLOADS, MAX_UPLOADS)
+    # 【修复 v2.23】源文件可能在复制后被外部清理（TOCTOU），stat 抛 OSError 会 500；
+    # 导入已成功，大小拿不到就按 0 回报，不影响入队。
+    try:
+        size = src.stat().st_size
+    except OSError:
+        size = 0
     return {"file_id": fid, "name": safe, "kind": info["kind"],
-            "size": src.stat().st_size, "path": str(dst),
+            "size": size, "path": str(dst),
             "media_url": f"/api/media/{fid}",
             "linked": not copied, "copied": copied}, None
 
 
 @app.post("/api/link")
-async def api_link(payload: dict):
-    """单路径零拷贝导入（手动填路径的兼容通道）。"""
+def api_link(payload: dict):
+    """单路径零拷贝导入（手动填路径的兼容通道）。
+
+    【修复 v2.23】改回同步 def（FastAPI 自动放线程池）。_link_one 跨卷时走
+    shutil.copy2，GB 级课件复制可达数分钟；旧 async def 直接在事件循环里跑，
+    期间整个服务（进度轮询 / 播放 / 其它接口）全部卡死。批量通道 api_link_batch
+    在 v2.11 已是同步 def，单路径通道漏改，这里对齐。
+    """
     data, err = _link_one(payload.get("path"))
     return JSONResponse({"error": err}, status_code=400) if err else data
 
@@ -1066,13 +1091,15 @@ DEFAULT_TASK_OPTS = {
 }
 
 
-def _already_done(name: str, size: int) -> bool:
+def _already_done(name: str, size: int, skip_done=None) -> bool:
     """【新增 v2.3】「跳过已转录」：同名同大小且已完成 / 正在跑 / 已排队，不重复入队。
 
     重复拖入同一批课件是批量操作里最常见的手误，光跳过 done 不够——
     夜里排好的 queued 任务再被拖一次就会变成两份，白跑一整晚。
+    【修复 v2.23】skip_done 可由调用方按本次请求传入，不再依赖临时改全局 QSTATE。
     """
-    if not QSTATE.get("skip_done"):
+    enabled = QSTATE.get("skip_done") if skip_done is None else skip_done
+    if not enabled:
         return False
     for t in TASKS.values():
         if t.get("status") not in ("done", "queued", "running") or t.get("name") != name:
@@ -1080,14 +1107,22 @@ def _already_done(name: str, size: int) -> bool:
         s = t.get("size")
         if s is None:
             p = _locate(t.get("path"), MEDIA)
-            s = p.stat().st_size if p and p.exists() else None
+            # 【修复 v2.23】exists() 与 stat() 之间文件可能被清理/改名（TOCTOU），
+            # 原来会抛 OSError 让入队接口 500；这里按「拿不到大小」处理。
+            try:
+                s = p.stat().st_size if p and p.exists() else None
+            except OSError:
+                s = None
         if s == size:
             return True
     return False
 
 
-def _enqueue_upload(file_id: str, opt: dict):
-    """建任务的唯一入口：单次转写、批量入队、文件夹监控都走这里。"""
+def _enqueue_upload(file_id: str, opt: dict, skip_done=None):
+    """建任务的唯一入口：单次转写、批量入队、文件夹监控都走这里。
+
+    【修复 v2.23】skip_done 透传给 _already_done，按本次请求生效，不污染全局状态。
+    """
     info = UPLOADS.get(file_id)
     if not info:
         # 【新增 v2.9】服务在「上传完成 → 点入队」之间重启过：内存登记没了，
@@ -1116,7 +1151,7 @@ def _enqueue_upload(file_id: str, opt: dict):
         size = src.stat().st_size if src.exists() else 0
     except OSError:
         size = 0
-    if _already_done(info["name"], size):
+    if _already_done(info["name"], size, skip_done=skip_done):
         return None, "同名同大小的课已完成，已跳过"
     tid = uuid.uuid4().hex[:12]
     TASKS[tid] = {
@@ -1131,6 +1166,9 @@ def _enqueue_upload(file_id: str, opt: dict):
         "itn": bool(opt.get("itn", True)),
         "termfix": bool(opt.get("termfix", True)),
         "termfix_auto": bool(opt.get("termfix_auto", True)),
+        # 【修复 v2.23】device 选项原来被静默丢弃：DEFAULT_TASK_OPTS 含 device，
+        # 但建任务时没写进 TASKS，_worker 恒用 auto，批量入队指定 cpu/gpu 无效。
+        "device": opt.get("device") or "auto",
     }
     _persist(tid)
     JOB_Q.put(tid)
@@ -1163,24 +1201,21 @@ def tasks_enqueue(payload: dict):
     given = payload.get("options") or {}
     if isinstance(given, dict):
         opt.update({k: v for k, v in given.items() if k in DEFAULT_TASK_OPTS})
-    # 单次调用内临时覆盖「跳过已转录」，不写全局状态
-    old = QSTATE.get("skip_done")
-    if "skip_done" in payload:
-        QSTATE["skip_done"] = bool(payload["skip_done"])
+    # 【修复 v2.23】「跳过已转录」按本次请求透传，不再临时改全局 QSTATE。
+    # 旧写法在 try 里改 QSTATE["skip_done"]、finally 恢复：并发的 /api/queue POST
+    # 可能把这个临时值持久化进 config/queue.json，两个并发入队还会互相覆盖恢复值。
+    sd = bool(payload["skip_done"]) if "skip_done" in payload else None
     created, skipped = [], []
-    try:
-        for fid in ids:
-            fid = str(fid)
-            tid, err = _enqueue_upload(fid, opt)
-            if tid:
-                created.append({"task_id": tid, "file_id": fid,
-                                "position": _queue_pos(tid)})
-            else:
-                skipped.append({"file_id": fid,
-                                "name": (UPLOADS.get(fid) or {}).get("name", fid),
-                                "reason": err})
-    finally:
-        QSTATE["skip_done"] = old
+    for fid in ids:
+        fid = str(fid)
+        tid, err = _enqueue_upload(fid, opt, skip_done=sd)
+        if tid:
+            created.append({"task_id": tid, "file_id": fid,
+                            "position": _queue_pos(tid)})
+        else:
+            skipped.append({"file_id": fid,
+                            "name": (UPLOADS.get(fid) or {}).get("name", fid),
+                            "reason": err})
     return {"ok": True, "created": created, "skipped": skipped,
             "waiting": len(JOB_Q.snapshot())}
 
@@ -1203,7 +1238,12 @@ def scan_inbox():
     for p in sorted(INBOX.iterdir()):
         if not p.is_file() or p.suffix.lower() not in ALLOWED_MEDIA_EXT:
             continue
-        size = p.stat().st_size
+        # 【修复 v2.23】文件可能在列举后被移走（TOCTOU），stat 抛 OSError 会让
+        # /api/queue/scan 直接 500；跳过这一个即可，不影响其余文件入队。
+        try:
+            size = p.stat().st_size
+        except OSError:
+            continue
         pending = any((t.get("name") == p.name and
                        (t.get("size") == size or t.get("size") is None))
                       for t in TASKS.values()
@@ -1299,19 +1339,25 @@ def api_queue_scan():
 
 
 @app.get("/api/task/{tid}")
-async def task_status(tid: str):
+def task_status(tid: str):
+    # 【修复 v2.23】同步 def：_rehydrate 会读 raw/clean.srt 并 parse_cues（长课
+    # 可达数百毫秒），旧 async def 在事件循环里跑会拖住所有并发请求（同 v1.8 reclean）。
     t = TASKS.get(tid)
     if not t:
         return JSONResponse({"error": "任务不存在"}, status_code=404)
     _rehydrate(t)
     src = _locate(t.get("path"), MEDIA)   # modified: 迁移后按文件名找回上传件
+    try:
+        size = src.stat().st_size if src else 0
+    except OSError:
+        size = 0                          # 【修复 v2.23】TOCTOU：文件刚被清理时不 500
     return {"status": t.get("status"), "logs": (t.get("logs") or [])[-80:],
             "error": t.get("error"), "result": t.get("result"),
             "name": t.get("name"), "file_id": t.get("file_id"),
             "stem": t.get("stem"), "elapsed": t.get("elapsed"),
             "path": str(src) if src else t.get("path"),
             "kind": media_type_of(t.get("name") or ""),
-            "size": src.stat().st_size if src else 0,
+            "size": size,
             "created": t.get("created"), "position": _queue_pos(tid),
             "progress": t.get("progress"),
             "started": t.get("started"), "finished": t.get("finished")}
@@ -1661,8 +1707,19 @@ def get_terms():
         return JSONResponse({"error": f"词表读取失败：{exc}"}, status_code=500)
 
 
+# 【修复 v2.23】词表保存串行化：save_terms 是「读 RULES → 改 → 写回」，
+# 两个并发保存（双标签页 / 快速连点）不加锁会丢更新（后写覆盖前写的组）。
+RULES_LOCK = threading.Lock()
+
+
 @app.post("/api/terms")
 def save_terms(payload: dict):
+    """保存口语词表（整个读-改-写在锁内串行，避免并发丢更新）。"""
+    with RULES_LOCK:
+        return _save_terms_impl(payload)
+
+
+def _save_terms_impl(payload: dict):
     """保存口语词表。
 
     只改各组的 words，mode / desc / conditional 等规则字段原样保留——
@@ -1887,8 +1944,12 @@ def api_learn_ignore(payload: dict):
 
 
 @app.get("/api/draft")
-async def get_draft(stem: str):
-    """取上次自动保存的校对稿；只有比原始识别稿新才值得恢复。"""
+def get_draft(stem: str):
+    """取上次自动保存的校对稿；只有比原始识别稿新才值得恢复。
+
+    【修复 v2.23】同步 def：读整份 edited.srt 并 parse_cues 是阻塞 CPU/IO，
+    旧 async def 会拖住事件循环（同 v1.8 reclean 范式）。
+    """
     s = _safe(stem)
     p = OUT / f"{s}.edited.srt"
     raw = OUT / f"{s}.raw.srt"
@@ -1898,9 +1959,17 @@ async def get_draft(stem: str):
         cues = parse_cues(p.read_text(encoding="utf-8"))
     except Exception as exc:
         return JSONResponse({"error": f"草稿读取失败：{exc}"}, status_code=400)
+    # 【修复 v2.23】stat 与 exists 之间文件可能被删（TOCTOU），拿不到 mtime 按 0。
+    try:
+        draft_mtime = p.stat().st_mtime
+    except OSError:
+        draft_mtime = 0
+    try:
+        raw_mtime = raw.stat().st_mtime if raw.exists() else 0
+    except OSError:
+        raw_mtime = 0
     return {"exists": True, "cues": cues,
-            "draft_mtime": p.stat().st_mtime,
-            "raw_mtime": raw.stat().st_mtime if raw.exists() else 0}
+            "draft_mtime": draft_mtime, "raw_mtime": raw_mtime}
 
 
 # ─────────────── 【新增 v2.12-p9】编辑态落盘（刷新 / 关页不丢校对稿） ───────────────
@@ -2314,8 +2383,12 @@ async def api_revise_meta():
 
 
 @app.post("/api/revise")
-async def api_revise(payload: dict):
-    """执行某一遍。无状态：输入是什么稿子，就从什么稿子改。"""
+def api_revise(payload: dict):
+    """执行某一遍。无状态：输入是什么稿子，就从什么稿子改。
+
+    【修复 v2.23】同步 def：RV.run_pass 是纯 CPU 的正则改写（长稿可达秒级），
+    旧 async def 在事件循环里跑会卡住整个服务（同 v1.8 reclean 范式）。
+    """
     try:
         n = int(payload.get("pass", 1))
     except (TypeError, ValueError):
@@ -2330,7 +2403,7 @@ async def api_revise(payload: dict):
 
 
 @app.post("/api/revise/save")
-async def api_revise_save(payload: dict):
+def api_revise_save(payload: dict):
     """每遍结果单独存 v0..v7，原稿 v0 永不覆盖。"""
     stem = _safe(payload.get("stem") or "draft")
     # modified: pass 传非数字会 ValueError 直接 500
@@ -2350,7 +2423,7 @@ async def api_revise_save(payload: dict):
 
 
 @app.get("/api/revise/versions")
-async def api_revise_versions(stem: str):
+def api_revise_versions(stem: str):
     d = REV / _safe(stem)
     out = {}
     if d.exists():
@@ -2362,8 +2435,12 @@ async def api_revise_versions(stem: str):
 
 
 @app.post("/api/revise/export")
-async def api_revise_export(payload: dict):
-    """导出成稿：md / txt / docx（公文版式）"""
+def api_revise_export(payload: dict):
+    """导出成稿：md / txt / docx（公文版式）
+
+    【修复 v2.23】同步 def：RV.to_docx 生成 docx 是阻塞 CPU/IO，旧 async def
+    会拖住事件循环。
+    """
     from fastapi import Response
     from urllib.parse import quote
 
@@ -2776,8 +2853,14 @@ def api_llm_polish(payload: dict):
 
 @app.get("/api/audio/{name}")
 async def api_audio(name: str):
+    # 【修复 v2.23】只服务 TTS 朗读产物 _tts_<hex>.mp3（api_revise_tts 的唯一产出）。
+    # 旧实现只挡 ../ 越界，却放行 out/ 下任意文件：_jobs/*.json（含本机路径与任务
+    # 参数）、_edit/*.json、.edited.srt 等内部文件都能被当成 audio/mpeg 读走。
+    # 这里按命名白名单收紧，与 /api/download 的后缀白名单同一思路；合法朗读不受影响。
+    if (not name.startswith("_tts_") or not name.endswith(".mp3")
+            or "/" in name or "\\" in name or ".." in name):
+        return JSONResponse({"error": "不存在"}, status_code=404)
     p = OUT / name
-    # modified: 同样改用 _inside；name 里带 ../ 时会被挡住
     if not _inside(p, OUT) or not p.exists():
         return JSONResponse({"error": "不存在"}, status_code=404)
     return FileResponse(p, media_type="audio/mpeg")
@@ -2845,7 +2928,13 @@ def api_peaks(file_id: str = "", stem: str = "", n: int = 2400):
         if cache.exists() and cache.stat().st_mtime >= src.stat().st_mtime:
             try:
                 data = json.loads(cache.read_text(encoding="utf-8"))
-                if not isinstance(data.get("mins"), list):
+                # 【修复 v2.23】缓存校验补全 maxs / duration：旧实现只查 mins，
+                # 缺 maxs 或 duration 的坏缓存会在后面 data["maxs"]/data["duration"]
+                # 抛 KeyError（在 try 外）→ 500。这里一并校验，不合格就重建。
+                if not (isinstance(data, dict)
+                        and isinstance(data.get("mins"), list)
+                        and isinstance(data.get("maxs"), list)
+                        and isinstance(data.get("duration"), (int, float))):
                     data = None
             except (ValueError, OSError):
                 data = None        # modified(v1.2): 半截缓存自动重建，不再 500

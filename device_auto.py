@@ -291,7 +291,12 @@ def _load_state() -> None:
         for k, v in (data.get("bad") or {}).items():
             if not isinstance(v, dict):
                 continue
-            until = float(v.get("until") or 0)
+            # 【修复 v2.23】until 可能是外部编辑坏的非数字串，float() 抛 ValueError
+            # 会在 import 期把整个服务带崩；坏条目跳过即可，不影响其余冷却记录。
+            try:
+                until = float(v.get("until") or 0)
+            except (TypeError, ValueError):
+                continue
             if until > now:
                 _BAD[k] = {"reason": str(v.get("reason") or "历史 GPU 异常")[:300],
                            "at": mono - (until - now), "until_epoch": until}
@@ -424,7 +429,13 @@ def _recover_inflight(log=None) -> None:
                 data.pop(kind, None)
                 changed = True
                 continue
-            if _pid_alive(int(v.get("pid") or 0)):
+            # 【修复 v2.23】pid 可能是外部编辑坏的非数字串，int() 抛 ValueError
+            # 会在 import 期把服务带崩；坏 pid 一律当「进程已死」走恢复逻辑。
+            try:
+                pid = int(v.get("pid") or 0)
+            except (TypeError, ValueError):
+                pid = 0
+            if _pid_alive(pid):
                 continue
             data.pop(kind, None)
             changed = True

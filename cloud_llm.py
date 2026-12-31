@@ -17,13 +17,19 @@
 """
 import json
 import os
+import threading
 import time
 import urllib.error
 import urllib.request
+import uuid
 from pathlib import Path
 
 BASE = Path(__file__).resolve().parent
 CONFIG = BASE / "config" / "cloud_llm.json"
+
+# 【修复 v2.23】配置读-改-写串行化：save_config 先 load 再改再写，
+# 两个并发请求（双标签页 / 保存与预设切换）不加锁会丢更新。
+_CFG_LOCK = threading.Lock()
 
 USD_CNY = float(os.environ.get("ASR_USD_CNY") or 7.1)
 
@@ -163,12 +169,44 @@ def _migrate(cfg):
     return cfg
 
 
+def _coerce_cfg(cfg: dict) -> dict:
+    """【修复 v2.23】数值/布尔字段类型净化，坏值回落默认，绝不抛异常。
+
+    load_config 原来只挡 JSON 损坏，不挡「值类型损坏」：手改 cloud_llm.json
+    把 price_in 写成 "abc" 时，cost_cny() 的 float() 会在整稿润色跑完后的
+    estimate() 阶段抛 ValueError，十几分钟的结果整份丢掉。这里在唯一读入口
+    把类型兜住，与 save_config 的校验口径一致。
+    """
+    def _f(key, default):
+        try:
+            v = float(cfg.get(key))
+            return v if v == v and abs(v) != float("inf") else default
+        except (TypeError, ValueError):
+            return default
+
+    def _i(key, default, lo, hi):
+        try:
+            return max(lo, min(hi, int(cfg.get(key))))
+        except (TypeError, ValueError):
+            return default
+
+    cfg["enabled"] = bool(cfg.get("enabled"))
+    cfg["price_in"] = _f("price_in", 0.0)
+    cfg["price_out"] = _f("price_out", 0.0)
+    cfg["timeout"] = _i("timeout", 120, 10, 600)
+    cfg["max_tokens"] = _i("max_tokens", 8192, 256, 32768)
+    if not isinstance(cfg.get("keys"), dict):
+        cfg["keys"] = {}
+    return cfg
+
+
 def load_config():
     """读配置；文件不存在/损坏都回落默认值，绝不因为配置把服务带崩。
 
     【新增 v2.4】旧版配置没有 keys 字段，这里做一次无损迁移：把已有的
     api_key 归到它当时的 preset 名下，用户不必重新录入。
     【新增 v2.7】DeepSeek 旧模型名 / 旧价格 / 旧额度按现行口径迁移。
+    【修复 v2.23】数值字段类型净化（_coerce_cfg），坏值不再让润色末段崩溃。
     """
     cfg = _blank()
     try:
@@ -182,74 +220,90 @@ def load_config():
         cfg["keys"] = {}
     if not cfg["keys"] and str(cfg.get("api_key") or "").strip():
         cfg["keys"][str(cfg.get("preset") or "glm-4-flash")] = str(cfg["api_key"]).strip()
-    return _migrate(cfg)
+    return _coerce_cfg(_migrate(cfg))
 
 
 def save_config(data):
     """原子写配置；校验 URL / 模型名；空 api_key 表示沿用**该预设**已存的密钥。"""
     if not isinstance(data, dict):
         raise ValueError("配置格式不对")
-    cur = load_config()
-    cfg = json.loads(json.dumps(cur))          # 深拷贝，别把 keys 改到缓存上
-    for k in ("enabled", "preset", "base_url", "model", "price_in",
-              "price_out", "currency", "timeout", "max_tokens", "thinking",
-              "local_model"):
-        if k in data:
-            cfg[k] = data[k]
-    preset = str(cfg.get("preset") or "glm-4-flash")
-    # 【新增 v2.7】未知预设一律归到 custom：否则会往 keys 里写一个
-    # 谁都不认识的槽位，界面上「已保存」但实际取不到 Key。
-    if preset not in PRESETS:
-        preset = "custom"
-    cfg["preset"] = preset
-    keys = cfg.setdefault("keys", {})
-    new_key = str(data.get("api_key") or "").strip()
-    if new_key:
-        # 只写当前预设自己的槽位，别的模型的 Key 原封不动
-        keys[preset] = new_key
-        cfg["api_key"] = new_key
-    else:
-        # 切换预设但未填新 Key：自动带出该预设已存的 Key；没存过就置空，
-        # 下面启用校验会明确提示「请填 API Key」，不会悄悄用别的模型的 Key。
-        cfg["api_key"] = str(keys.get(preset) or "")
-    cfg["enabled"] = bool(cfg["enabled"])
-    cfg["base_url"] = str(cfg["base_url"] or "").strip().rstrip("/")
-    cfg["model"] = str(cfg["model"] or "").strip()
-    # 【新增 v2.16】本地模型只记「相对 MODEL_DIR 的 .gguf 路径」：
-    # 拒绝绝对路径 / 盘符 / ..，避免配置被改后读到模型目录以外的文件。
-    lm = str(cfg.get("local_model") or "").strip().replace("\\", "/")
-    if lm:
-        if (not lm.lower().endswith(".gguf") or ".." in lm
-                or lm.startswith("/") or ":" in lm or len(lm) > 200):
-            raise ValueError("本地模型要填 D:/AI/models/llm 下的 .gguf 相对路径")
-    cfg["local_model"] = lm
-    if cfg["enabled"]:
-        if not cfg["base_url"].startswith(("http://", "https://")):
-            raise ValueError("接口地址要以 http:// 或 https:// 开头")
-        if not cfg["model"]:
-            raise ValueError("请填模型名")
-        if not str(cfg["api_key"]).strip() and not cfg["base_url"].startswith("http://127.0.0.1"):
-            raise ValueError("请填 API Key")
-    try:
-        cfg["price_in"] = float(cfg["price_in"] or 0)
-        cfg["price_out"] = float(cfg["price_out"] or 0)
-        cfg["timeout"] = max(10, min(600, int(cfg["timeout"] or 120)))
-        cfg["max_tokens"] = max(256, min(32768, int(cfg["max_tokens"] or 8192)))
-    except (TypeError, ValueError) as exc:
-        raise ValueError(f"数值配置不合法：{exc}") from exc
-    # 只有明确写 off/disabled 才关；其余（含旧配置没有该字段）走 auto，
-    # 避免升级后把用户自己想要的思考模式悄悄改掉。
-    cfg["thinking"] = ("off" if str(cfg.get("thinking") or "").strip().lower()
-                       in ("off", "disabled", "false", "0") else "auto")
-    CONFIG.parent.mkdir(parents=True, exist_ok=True)
-    tmp = CONFIG.with_name(f"cloud_llm.{os.getpid()}.tmp")
-    tmp.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
-    os.replace(tmp, CONFIG)
-    try:
-        os.chmod(CONFIG, 0o600)          # Windows 上尽力而为，Unix 上生效
-    except OSError:
-        pass
-    return cfg
+    # 【修复 v2.23】整个读-改-写串行化，避免并发保存丢更新。
+    with _CFG_LOCK:
+        cur = load_config()
+        cfg = json.loads(json.dumps(cur))          # 深拷贝，别把 keys 改到缓存上
+        for k in ("enabled", "preset", "base_url", "model", "price_in",
+                  "price_out", "currency", "timeout", "max_tokens", "thinking",
+                  "local_model"):
+            if k in data:
+                cfg[k] = data[k]
+        preset = str(cfg.get("preset") or "glm-4-flash")
+        # 【新增 v2.7】未知预设一律归到 custom：否则会往 keys 里写一个
+        # 谁都不认识的槽位，界面上「已保存」但实际取不到 Key。
+        if preset not in PRESETS:
+            preset = "custom"
+        cfg["preset"] = preset
+        keys = cfg.setdefault("keys", {})
+        new_key = str(data.get("api_key") or "").strip()
+        if new_key:
+            # 只写当前预设自己的槽位，别的模型的 Key 原封不动
+            keys[preset] = new_key
+            cfg["api_key"] = new_key
+        else:
+            # 切换预设但未填新 Key：自动带出该预设已存的 Key；没存过就置空，
+            # 下面启用校验会明确提示「请填 API Key」，不会悄悄用别的模型的 Key。
+            cfg["api_key"] = str(keys.get(preset) or "")
+        cfg["enabled"] = bool(cfg["enabled"])
+        cfg["base_url"] = str(cfg["base_url"] or "").strip().rstrip("/")
+        cfg["model"] = str(cfg["model"] or "").strip()
+        # 【新增 v2.16】本地模型只记「相对 MODEL_DIR 的 .gguf 路径」：
+        # 拒绝绝对路径 / 盘符 / ..，避免配置被改后读到模型目录以外的文件。
+        lm = str(cfg.get("local_model") or "").strip().replace("\\", "/")
+        if lm:
+            if (not lm.lower().endswith(".gguf") or ".." in lm
+                    or lm.startswith("/") or ":" in lm or len(lm) > 200):
+                raise ValueError("本地模型要填 D:/AI/models/llm 下的 .gguf 相对路径")
+        cfg["local_model"] = lm
+        if cfg["enabled"]:
+            if not cfg["base_url"].startswith(("http://", "https://")):
+                raise ValueError("接口地址要以 http:// 或 https:// 开头")
+            if not cfg["model"]:
+                raise ValueError("请填模型名")
+            if not str(cfg["api_key"]).strip() and not cfg["base_url"].startswith("http://127.0.0.1"):
+                raise ValueError("请填 API Key")
+        try:
+            cfg["price_in"] = float(cfg["price_in"] or 0)
+            cfg["price_out"] = float(cfg["price_out"] or 0)
+            cfg["timeout"] = max(10, min(600, int(cfg["timeout"] or 120)))
+            cfg["max_tokens"] = max(256, min(32768, int(cfg["max_tokens"] or 8192)))
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"数值配置不合法：{exc}") from exc
+        # 只有明确写 off/disabled 才关；其余（含旧配置没有该字段）走 auto，
+        # 避免升级后把用户自己想要的思考模式悄悄改掉。
+        cfg["thinking"] = ("off" if str(cfg.get("thinking") or "").strip().lower()
+                           in ("off", "disabled", "false", "0") else "auto")
+        CONFIG.parent.mkdir(parents=True, exist_ok=True)
+        # 【修复 v2.23】uuid 临时名 + PermissionError 重试，对齐 server._atomic_write。
+        # 旧固定 `cloud_llm.<pid>.tmp` 在同进程并发保存时互相覆盖 → FileNotFoundError。
+        tmp = CONFIG.with_name(f"{CONFIG.name}.{uuid.uuid4().hex[:8]}.tmp")
+        try:
+            tmp.write_text(json.dumps(cfg, ensure_ascii=False, indent=2),
+                           encoding="utf-8")
+            for attempt in range(3):
+                try:
+                    os.replace(tmp, CONFIG)
+                    break
+                except PermissionError:
+                    if attempt == 2:
+                        raise
+                    time.sleep(0.05)
+        except OSError:
+            tmp.unlink(missing_ok=True)
+            raise
+        try:
+            os.chmod(CONFIG, 0o600)          # Windows 上尽力而为，Unix 上生效
+        except OSError:
+            pass
+        return cfg
 
 
 def apply_preset(key):

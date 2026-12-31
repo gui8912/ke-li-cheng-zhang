@@ -20,6 +20,7 @@ import subprocess
 import sys
 import threading                    # 【新增 v2.4】FunASR 整段识别期间的心跳进度
 import time
+import uuid                        # 【新增 v2.23】转码临时文件随机名
 import warnings
 from pathlib import Path
 
@@ -38,6 +39,36 @@ os.environ.setdefault("HF_HUB_CACHE", str(MODEL_ROOT / "huggingface" / "hub"))
 
 MEDIA_EXT = {".mp4", ".mkv", ".avi", ".mov", ".flv", ".wmv", ".webm",
              ".mp3", ".m4a", ".wav", ".flac", ".aac", ".ogg", ".wma"}
+
+# 【新增 v2.23】转码超时上限（秒）。损坏 / 异常输入会让 ffmpeg 解码器无限期挂住，
+# 队列 worker 线程随之永久卡死（与 v1.2 给波形解码加超时同一类坑）。音频转码
+# 正常远快于实时，1800s 极宽裕，正常课件不会触发；可用 ASR_FFMPEG_TIMEOUT 调整。
+FFMPEG_TIMEOUT = int(os.environ.get("ASR_FFMPEG_TIMEOUT") or 1800)
+
+
+def _atomic_write(p: Path, text: str) -> None:
+    """【新增 v2.23】产物原子写：uuid 临时名 + os.replace + PermissionError 重试。
+
+    对齐 server._atomic_write / edit_state 的既有标准。识别产物（raw.srt /
+    raw.txt / meta.json / tracks.json）是重启重建、文稿对齐、同名去重的依据，
+    写到一半进程退出会留下半截文件，让下游悄悄退化。临时名带随机后缀，
+    服务端与命令行同时跑同一输出目录时也不互相覆盖。
+    """
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_name(f"{p.name}.{uuid.uuid4().hex[:8]}.tmp")
+    try:
+        tmp.write_text(text, encoding="utf-8")
+        for attempt in range(3):
+            try:
+                os.replace(tmp, p)
+                break
+            except PermissionError:
+                if attempt == 2:
+                    raise
+                time.sleep(0.05)
+    except OSError:
+        tmp.unlink(missing_ok=True)
+        raise
 
 MODELS = {
     "paraformer": {
@@ -106,15 +137,26 @@ def ensure_wav(src: Path, outdir: Path, stem: str = None) -> Path:
         print(f"  复用已转码音频：{dst.name}")
         return dst
     print(f"  转码中：{src.name} → 16kHz 单声道")
+    # 【修复 v2.23】先写随机临时名再原子替换：旧实现直接写 dst，转码中途被强杀
+    # 会留下半截 wav，而它的 mtime 比源新，下次 ensure_wav 误判「已转码」直接复用，
+    # 把截断音频送进模型。临时名带 uuid，并发转码同名文件也不互相覆盖。
+    tmp = dst.with_name(f"{stem}.16k.{uuid.uuid4().hex[:8]}.wav")
     cmd = [exe, "-y", "-i", str(src), "-vn", "-ar", "16000", "-ac", "1",
-           "-f", "wav", str(dst)]
-    p = subprocess.run(cmd, capture_output=True)
+           "-f", "wav", str(tmp)]
+    try:
+        p = subprocess.run(cmd, capture_output=True, timeout=FFMPEG_TIMEOUT)
+    except subprocess.TimeoutExpired as exc:
+        tmp.unlink(missing_ok=True)
+        raise RuntimeError(
+            f"ffmpeg 转码超时（{FFMPEG_TIMEOUT}s），文件可能损坏：{src.name}") from exc
     if p.returncode != 0:
+        tmp.unlink(missing_ok=True)
         # modified(v1.2): 库函数不该调 sys.exit()。SystemExit 是 BaseException，
         # 服务端队列线程的 except Exception 抓不到，一个坏音频就能让整个
         # 串行队列静默停摆。改成普通异常，由 CLI / worker 各自处理。
         raise RuntimeError(
             f"ffmpeg 转码失败：{p.stderr.decode('utf-8', 'ignore')[-800:]}")
+    os.replace(tmp, dst)
     return dst
 
 
@@ -1314,14 +1356,14 @@ def write_outputs(item: dict, stem: str, outdir: Path, meta: dict) -> dict:
         meta["alignment_error"] = ts_report["alignment_error"]
 
     raw_txt = outdir / f"{stem}.raw.txt"
-    raw_txt.write_text("\n".join(s["text"] for s in sentences), encoding="utf-8")
+    _atomic_write(raw_txt, "\n".join(s["text"] for s in sentences))
 
     cues = cues_with_time(sentences)
     srt_lines = []
     for i, (st, et, body) in enumerate(cues, 1):
         srt_lines.append(f"{i}\n{fmt_ts(st)} --> {fmt_ts(et)}\n{body}\n")
     raw_srt = outdir / f"{stem}.raw.srt"
-    raw_srt.write_text("\n".join(srt_lines), encoding="utf-8")
+    _atomic_write(raw_srt, "\n".join(srt_lines))
 
     # modified: 落盘字级时间戳，文稿对齐（align.py）直接复用，不必重跑模型
     payload = {"meta": meta, "text": text, "sentences": sentences,
@@ -1330,11 +1372,9 @@ def write_outputs(item: dict, stem: str, outdir: Path, meta: dict) -> dict:
         payload["piece_end_offsets"] = item["piece_end_offsets"]
     # modified(v1.2): 原子写。这个 json 同时是 unique_stem 去重和文稿对齐的
     # 依据，半截文件会让两者悄悄退化（误覆盖旧产物 / 对齐报「没时间戳」）。
+    # 【修复 v2.23】临时名改 uuid（旧固定 .json.tmp 并发会互相覆盖）。
     meta_path = outdir / f"{stem}.json"
-    tmp = meta_path.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2),
-                   encoding="utf-8")
-    os.replace(tmp, meta_path)
+    _atomic_write(meta_path, json.dumps(payload, ensure_ascii=False, indent=2))
 
     return {"cues": len(cues), "chars": len(text),
             "srt": raw_srt, "txt": raw_txt, "json": outdir / f"{stem}.json",
@@ -1474,16 +1514,12 @@ def run_pipeline(src: Path, model_key: str = "paraformer", do_clean: bool = True
             notes=["本地识别，未启用云端整理稿"],
         )
     tracks_path = outdir / f"{stem}.tracks.json"
-    tmp = tracks_path.with_suffix(".json.tmp")
-    tmp.write_text(tracks.to_json(), encoding="utf-8")
-    os.replace(tmp, tracks_path)
+    _atomic_write(tracks_path, tracks.to_json())
 
     # 【新增 v1.3】讲稿轨单独成文，供七遍改稿直接取用；没有整理稿时不生成。
     script_txt = outdir / f"{stem}.script.txt"
     if tracks.has_script:
-        tmp = script_txt.with_suffix(".txt.tmp")
-        tmp.write_text(tracks.script_text, encoding="utf-8")
-        os.replace(tmp, script_txt)
+        _atomic_write(script_txt, tracks.script_text)
         log(f"整理稿已另存：{script_txt.name}（不影响字幕时间轴）")
     log(f"✓ {out['cues']} 条字幕 / {out['chars']} 字，识别耗时 {meta['elapsed_s']}s")
 
@@ -1553,7 +1589,7 @@ def run_pipeline(src: Path, model_key: str = "paraformer", do_clean: bool = True
         if echo_dropped:
             log(f"热词回声：讲稿轨剔除 {len(echo_dropped)} 行（字幕轨保留原文）")
         clean_txt = outdir / f"{stem}.clean.txt"
-        clean_txt.write_text("\n".join(doc), encoding="utf-8")
+        _atomic_write(clean_txt, "\n".join(doc))
 
         # 字幕走 cue 级
         cues_in = ct.parse_srt(out["srt"].read_text(encoding="utf-8"))
@@ -1569,7 +1605,7 @@ def run_pipeline(src: Path, model_key: str = "paraformer", do_clean: bool = True
                         "changes": [f"{a}·{b}" for a, b, _ in chg],
                     })
         clean_srt = outdir / f"{stem}.clean.srt"
-        clean_srt.write_text(ct.build_srt(kept), encoding="utf-8")
+        _atomic_write(clean_srt, ct.build_srt(kept))
 
         # 【新增 v2.15】空字幕门禁：拿清理前的 cues 重建应有行，逐行对账。
         # 以前被删空的行在 kept 里静默消失，屏幕上少一句却没有任何提示。
@@ -1606,7 +1642,7 @@ def run_pipeline(src: Path, model_key: str = "paraformer", do_clean: bool = True
             esc = lambda s: str(s).replace("|", "\\|")
             rep.append(f"| {esc(orig)} | {esc(new)} | {esc(c)} | {esc(w)} |")
         report = outdir / f"{stem}.clean.report.md"
-        report.write_text("\n".join(rep), encoding="utf-8")
+        _atomic_write(report, "\n".join(rep))
 
         result.update({
             "clean_srt_path": clean_srt, "clean_txt_path": clean_txt,

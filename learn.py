@@ -28,6 +28,7 @@ import hashlib
 import json
 import os
 import re
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -38,6 +39,11 @@ STATS = LEARN_DIR / "stats.json"
 CORRECTIONS = BASE / "terms" / "corrections.txt"
 ALIASES = BASE / "terms" / "aliases.txt"
 TERMS = BASE / "terms" / "hotwords.txt"
+
+# 【修复 v2.23】record / accept / ignore 都是「读 stats → 改 → 写回」。
+# 自动保存（/api/save 每 1.2s）与用户点「采纳」会并发跑，不加锁会丢更新
+# （后写覆盖前写，采纳标记被抹掉、候选重复出现）。用可重入锁串行化。
+_LOCK = threading.RLock()
 
 MIN_COUNT = 2          # 同一处修改出现几次才列为候选
 MIN_SEG, MAX_SEG = 2, 20   # 差异片段长度范围（单字噪声太大；太长的多半是改写）
@@ -76,7 +82,15 @@ def _save(d: dict) -> None:
     tmp = STATS.with_name(f"{STATS.name}.{uuid.uuid4().hex[:8]}.tmp")
     try:
         tmp.write_text(json.dumps(d, ensure_ascii=False, indent=2), encoding="utf-8")
-        os.replace(tmp, STATS)
+        # 【修复 v2.23】Windows 瞬时占用重试，对齐 server._atomic_write 标准。
+        for attempt in range(3):
+            try:
+                os.replace(tmp, STATS)
+                break
+            except PermissionError:
+                if attempt == 2:
+                    raise
+                time.sleep(0.05)
     except OSError:
         tmp.unlink(missing_ok=True)
         raise
@@ -154,6 +168,12 @@ def _classify(old: str, new: str, terms: set) -> str:
 # ────────────────────── 记录 ──────────────────────
 
 def record(stem: str, before_cues: list, after_cues: list) -> int:
+    """对比系统产出与用户提交，累计候选（读-改-写在锁内串行）。"""
+    with _LOCK:
+        return _record_impl(stem, before_cues, after_cues)
+
+
+def _record_impl(stem: str, before_cues: list, after_cues: list) -> int:
     """对比系统产出与用户提交，累计候选。返回新增/更新的候选条数。"""
     if not before_cues or not after_cues:
         return 0
@@ -234,13 +254,32 @@ def _append_line(path: Path, line: str) -> bool:
         nl = "\n"
         txt = ""
     out = (txt + line + "\n").replace("\n", nl)
-    tmp = path.with_name(path.name + ".tmp")
-    tmp.write_bytes(out.encode("utf-8"))
-    os.replace(tmp, path)
+    # 【修复 v2.23】uuid 临时名 + 重试：旧固定 `<名>.tmp` 在并发追加时互相覆盖
+    # → FileNotFoundError；与 glossary 写同一文件时也不再撞临时名。
+    tmp = path.with_name(f"{path.name}.{uuid.uuid4().hex[:8]}.tmp")
+    try:
+        tmp.write_bytes(out.encode("utf-8"))
+        for attempt in range(3):
+            try:
+                os.replace(tmp, path)
+                break
+            except PermissionError:
+                if attempt == 2:
+                    raise
+                time.sleep(0.05)
+    except OSError:
+        tmp.unlink(missing_ok=True)
+        raise
     return True
 
 
 def accept(key: str, kind: str = None) -> tuple:
+    """采纳候选：写入对应词表（读-改-写在锁内串行）。返回 (是否写入, 说明)。"""
+    with _LOCK:
+        return _accept_impl(key, kind)
+
+
+def _accept_impl(key: str, kind: str = None) -> tuple:
     """采纳候选：写入对应词表。返回 (是否写入, 说明)。"""
     d = _load()
     rec = d.get(key)
@@ -267,6 +306,11 @@ def accept(key: str, kind: str = None) -> tuple:
 
 
 def ignore(key: str) -> bool:
+    with _LOCK:
+        return _ignore_impl(key)
+
+
+def _ignore_impl(key: str) -> bool:
     d = _load()
     rec = d.get(key)
     if not rec:

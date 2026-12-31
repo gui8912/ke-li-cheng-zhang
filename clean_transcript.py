@@ -867,7 +867,12 @@ def hotword_echo(text: str, hotwords) -> list:
     eff = "".join(c for c in s if c not in _PUNCT)
     if len(eff) < ECHO_MIN_WORDS * 2:
         return []
-    rx = re.compile("|".join(sorted(set(words), key=len, reverse=True)))
+    # 【修复 v2.23】热词来自用户可编辑的 terms/hotwords.txt，可能含正则元字符
+    # （如「维生素C(片)」「GSP+」）。旧实现直接拼进 re.compile：含「+/*/?」等
+    # 会抛 re.error 让整趟清理崩溃，含「.()」会误匹配，把正常讲课行误判成回声删掉。
+    # 这里逐词 re.escape，只按字面匹配。
+    rx = re.compile("|".join(re.escape(w)
+                             for w in sorted(set(words), key=len, reverse=True)))
     ms = list(rx.finditer(s))
     if not ms:
         return []
