@@ -1,0 +1,62 @@
+# 课理成章 依赖清单
+# 依据开发机实际可运行环境（pip freeze）整理。核心段（未注释）为「启动 + 本地转写 + 清洗 + 导出 Word」最小集。
+# 安装：python -m pip install -r requirements.txt
+# 说明：以下「>=版本」为开发机验证通过的版本；更新的兼容版本亦可。
+# 注意：本清单尚未在全新干净环境从零安装验证，首次发布前请在干净 venv 实测一次。
+
+# ---- Web 服务（server.py）----
+fastapi>=0.162.0
+uvicorn>=0.54.0
+python-multipart>=0.0.32      # FastAPI 上传 File/Form/UploadFile 必需，缺了启动即报错
+
+# ---- ASR 转写核心 ----
+modelscope>=1.37.1            # 模型下载（离线时从本机缓存解析）
+qwen-asr>=0.0.6               # Qwen3-ASR 主引擎
+torch                         # 推理后端；CPU 直接装。GPU 见文末说明，勿直接沿用本行装 GPU 版
+numpy>=2.3.5
+soundfile>=0.14.0             # wav 读取
+imageio-ffmpeg>=0.6.0         # 捆绑 ffmpeg，转码用（普通用户无需单独安装 ffmpeg）
+
+# ---- 文稿清洗 / 术语纠错 ----
+jieba>=0.42.1
+cn2an>=0.5.24
+RapidFuzz>=3.14.6
+
+# ---- 导出 Word ----
+python-docx>=1.2.0
+
+# ---- 系统 / HTTP ----
+psutil>=7.2.2                 # 端口单实例、进程管理
+requests>=2.34.2
+
+# ======================================================================
+# 以下为【可选依赖】，默认不安装。对应功能不用可保持注释；
+# 用到某功能报 ModuleNotFoundError 时，取消对应行注释再 pip install 即可。
+# ======================================================================
+
+# 本地 LLM 润色（离线 GGUF；Vulkan/CUDA 构建方式见 课理成章.txt）
+# llama-cpp-python
+
+# 在线 TTS 朗读（api_revise_tts；edge-tts 需联网，纯离线用户可不装）
+# edge-tts>=7.3.1
+
+# Paraformer 备用 ASR 引擎
+# funasr>=1.4.16
+
+# 术语 OCR（截图提词）：rapidocr 或 paddleocr 任选
+# rapidocr>=3.9.2
+# onnxruntime>=1.29.0
+# paddleocr>=3.6.0
+# pillow>=12.2.0
+
+# 音频分析（波形/特征等部分功能）
+# librosa>=1.0.0
+# pydub>=0.25.1
+
+# 旧版 Gradio 界面（仅 gui.py 用；新版 server.py 不需要）
+# gradio>=6.17.3
+
+# GPU 后端（按显卡替换上面的 CPU torch，二选一）：
+#   Intel Arc (XPU)：pip install torch --index-url https://download.pytorch.org/whl/xpu
+#                    再装 intel-extension-for-pytorch
+#   任意显卡 DirectML：pip install torch-directml

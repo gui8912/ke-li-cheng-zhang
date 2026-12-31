@@ -30,8 +30,18 @@ import device_auto as DA          # 【新增 v2.20】有显卡优先显卡 / �
 BASE = Path(__file__).resolve().parent
 TERMS = BASE / "terms"
 
-# 模型目录可用环境变量覆盖：换更大的模型、或放到别的盘时不用改代码
-MODEL_DIR = Path(os.environ.get("ASR_LLM_DIR") or r"D:\AI\models\llm")
+# 模型目录：优先 ASR_LLM_DIR 环境变量；其次沿用开发机约定 D:\AI\models\llm
+# （仅当存在时采用，本机行为不变）；否则回退到项目内 ./models/llm，免 D 盘开箱即用。
+def _default_llm_dir() -> Path:
+    if os.environ.get("ASR_LLM_DIR"):
+        return Path(os.environ["ASR_LLM_DIR"])
+    legacy = Path(r"D:\AI\models\llm")
+    if legacy.exists():
+        return legacy
+    return BASE / "models" / "llm"
+
+
+MODEL_DIR = _default_llm_dir()
 
 # 【修改 v2.4】原来 8000 字直接拒绝，3 万字的课件稿根本没法润色。
 # 底层本来就按 CHUNK_CHARS=700 整句分块、逐块送模型、再拼回一整篇，

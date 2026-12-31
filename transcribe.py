@@ -31,8 +31,19 @@ warnings.filterwarnings("ignore")
 BASE = Path(__file__).resolve().parent
 HOTWORD_FILE = BASE / "terms" / "hotwords.txt"
 
-# 模型统一放 D 盘，不占 C 盘空间。可用环境变量 ASR_MODEL_ROOT 覆盖。
-MODEL_ROOT = Path(os.environ.get("ASR_MODEL_ROOT") or r"D:\AI\models")
+# 模型根解析：优先 ASR_MODEL_ROOT 环境变量；其次沿用开发机约定 D:\AI\models
+# （仅当该目录确实存在时采用，向后兼容本机现有模型库，行为不变）；否则回退到
+# 项目内 ./models——普通笔记本没有 D 盘也能开箱即用，模型随用随下到项目目录。
+def _default_model_root() -> Path:
+    if os.environ.get("ASR_MODEL_ROOT"):
+        return Path(os.environ["ASR_MODEL_ROOT"])
+    legacy = Path(r"D:\AI\models")
+    if legacy.exists():
+        return legacy
+    return BASE / "models"
+
+
+MODEL_ROOT = _default_model_root()
 os.environ.setdefault("MODELSCOPE_CACHE", str(MODEL_ROOT / "modelscope"))
 os.environ.setdefault("HF_HOME", str(MODEL_ROOT / "huggingface"))
 os.environ.setdefault("HF_HUB_CACHE", str(MODEL_ROOT / "huggingface" / "hub"))

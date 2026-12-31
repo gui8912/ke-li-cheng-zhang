@@ -1,9 +1,17 @@
 @echo off
 setlocal
 cd /d "%~dp0"
-set "PY=D:\AI\venvs\klcz-gpu\Scripts\python.exe"
-if not exist "%PY%" set "PY=C:\Users\guiker\.workbuddy\binaries\python\envs\default\Scripts\python.exe"
-if not exist "%PY%" set "PY=python"
+set "PY="
+if exist ".venv\Scripts\python.exe" set "PY=.venv\Scripts\python.exe"
+if not defined PY if exist "D:\AI\venvs\klcz-gpu\Scripts\python.exe" set "PY=D:\AI\venvs\klcz-gpu\Scripts\python.exe"
+if not defined PY if exist "C:\Users\guiker\.workbuddy\binaries\python\envs\default\Scripts\python.exe" set "PY=C:\Users\guiker\.workbuddy\binaries\python\envs\default\Scripts\python.exe"
+if not defined PY ( where python >nul 2>nul && set "PY=python" )
+if not defined PY ( where py >nul 2>nul && set "PY=py" )
+if not defined PY (
+  echo 未找到 Python，请先安装 Python 3.10+ 或创建 .venv。
+  pause
+  exit /b 1
+)
 echo.
 echo ============================================================
 echo   Self check: python / deps / models / terms / service
