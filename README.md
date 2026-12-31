@@ -1680,5 +1680,29 @@ CPU 足够，不需要显卡。Qwen3-ASR 用 bf16 比 fp32 快 45%（6.1s → 8.
 对齐对比：`band_down=0`、无 >30s 跳远、`band_up` 共 2 行，2090 句真实长句切行文字守恒且弱收尾非末行
 由 322 降至 127；前端 `<script>` `node --check` 通过。服务 health 版本 `2.22`。
 
+## v2.23（2026-12-31）：稳定性审计 + 发布准备 + 术语库扩充
+
+### 稳定性审计（`19244ad`，回归/对抗测试见 `samples/test_audit_v223*.py`）
+- **原子写与类型净化**：`queue_state.py` / `cloud_llm.py` / `slice_cache.py` / `learn.py` 落盘对齐 `server._atomic_write`（临时文件 + `os.replace` + Windows 瞬时占用重试）；配置读回时净化 NaN/Inf/越界/嵌套坏值。
+- **热词正则转义**：`clean_transcript.hotword_echo` 对热词做 `re.escape`，元字符/超长输入不再拖垮或误判。
+- **转码超时与原子产物**：`transcribe.ensure_wav` 加超时、先写临时文件成功后再原子替换，失败不留半截 wav；`write_outputs` 原子写。
+- **阻塞端点线程池化**：`server.py` 中 `api_link` / `task_status` / `get_draft` / `api_revise*` 等由 `async def` 改为同步 `def`（FastAPI 自动走线程池），不再堵事件循环。
+- **安全与透传**：`api_audio` 加白名单防越权读；`device` 选项与 `skip_done` 正确透传到入队；`api_peaks` 坏缓存与状态文件加固。
+- **并发锁**：词表保存与学习采纳/忽略（`learn._accept_impl` / `_ignore_impl`）加锁，避免并发写词表互相覆盖。
+
+### 发布准备（`fd4dda7`）
+- 新增 `requirements.txt`：核心段（Web 服务 / ASR / 清洗纠错 / 导出 Word / 系统 HTTP）+ 可选依赖分层（本地 LLM、TTS、Paraformer、OCR、GPU 后端），按开发机实际可运行环境整理。
+- 5 个 `.bat` 改为通用 Python 探测：`.venv → klcz-gpu → workbuddy → python → py`，普通机器没有 D 盘 venv 时回退系统 Python；本机仍命中 `klcz-gpu`。统一加 `chcp 65001 >nul` 防中文提示乱码，`启动界面.bat` 的探测顺序已与其余 4 个对齐。
+- 模型目录解析（`transcribe.py` / `llm_polish.py`）：环境变量（`ASR_MODEL_ROOT` / `ASR_LLM_DIR`）优先；开发机 `D:\AI\models` 存在时沿用；否则回退项目内 `./models`（已列入 `.gitignore`），普通笔记本免 D 盘开箱即用。
+- 待办（未做）：`requirements.txt` 尚未在全新干净 venv 从零安装验证（文件头已注明）。
+
+### 术语库扩充（`77c5288`、`aaf60b5`）
+- `terms/corrections.txt`：+20 条（`信号项=>星号项`、`非减=>飞检`；无菌/洁净/体系/经营等 18 条错词校正），均按「域内低概率判据」筛选；`追诉=>追溯` 等有误改风险的不收并在表内写明理由。
+- `terms/aliases.txt`：+`ADR=>药品不良反应`、`SAE=>严重不良事件`。
+- `terms/hotwords.txt`：+`驻厂监督|15`、`星号项|20`；现 454 条、接近 500 条上限，后续优先清理低权重长尾词，不再大批量新增。
+- `rules/filler_words.json` 未动，「我们 / 咱们」仍为 `mode=always`。
+
+验证：`test_audit_v223` 25/25、`_server` 21/21、`_transcribe` 6/6、`_adversarial` 对抗探针正常；`test_v221` 37/37、`test_v222` 45/45、`test_v220` 70/70、`test_v213` 51/51、`test_v215` 91/91；`eval_clean.py` 17/17；`tools/selfcheck.py` 40 项 38 PASS / 2 WARN / 0 FAIL；服务 health 版本 `2.23`。
+
 ## GitHub 调研时间标记
 - 下次调研起点记录：`GitHub调研_时间标记.md`（标注「按上次调研起算」，基线 `2026-12-31T01:46:20+08:00`）。

@@ -284,7 +284,7 @@ def main():
     ok("「我们」「咱们」仍在语气词无条件删除组",
        "我们" in g_w and "咱们" in g_w and rules["groups"]["语气词"].get("mode") == "always")
     ok("固定 PROMPT 模板未改", LP.PROMPT == "<transcript>\n{text}\n</transcript>")
-    ok("health 版本号为 2.22", S.api_health()["version"] == "2.22")
+    ok("health 版本号 ≥ 2.22", S.api_health()["version"] in ("2.22", "2.23"))
 
     print(f"\n合计：PASS={PASS} FAIL={FAIL}")
     sys.exit(1 if FAIL else 0)

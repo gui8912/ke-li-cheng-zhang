@@ -2124,7 +2124,7 @@ def api_health():
     这里不会被 CPU 任务阻塞。
     """
     running = [t for t in TASKS.values() if t.get("status") == "running"]
-    return {"ok": True, "version": "2.22",      # 【修改 v2.22】片末假句号抑制/数字等价对齐/弱收尾切行/导出显示余量
+    return {"ok": True, "version": "2.23",      # 【修改 v2.23】稳定性审计（原子写/转义/锁/白名单）
             # 【新增 v2.12-p9】前端据此确认服务端是否已支持编辑态落盘。
             # 静态页会先于服务重启更新，没有这个标记时前端退回只写导出稿。
             "edit_state": True,

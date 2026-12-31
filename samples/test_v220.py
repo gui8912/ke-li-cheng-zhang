@@ -327,7 +327,8 @@ def test_api():
     import server as S
     with TestClient(S.app) as c:
         h = c.get("/api/health").json()
-        ok("health 版本 2.20+ 且带 device_auto", h.get("version") in ("2.20", "2.21", "2.22")
+        ok("health 版本 2.20+ 且带 device_auto",
+           h.get("version") in ("2.20", "2.21", "2.22", "2.23")
            and h.get("device_auto"))
         d = c.get("/api/device/status").json()
         ok("device/status 结构完整",
